@@ -105,12 +105,14 @@ Suggests: unrar, qt6-image-formats-plugins
 Maintainer: $MAINTAINER
 Homepage: https://github.com/kenjiiida-commits/Kiwami
 Description: small window that identifies file types and fixes extensions
- Kiwami (極み窓) is a small, always-on-top window for Ubuntu. Drop files on it
+ Kiwami is a small, always-on-top window for Ubuntu. Drop files on it
  to see what they really contain, judged from their content rather than their
  name, and whether the extension matches. Wrong extensions can be fixed with
  one click, one by one or in bulk.
  .
- It can also rename files, change permissions and timestamps (with undo),
+ It can also rename files one by one or in bulk (numbering, find and
+ replace, prefix and suffix, photo capture date or random names), change
+ permissions and timestamps (with undo),
  show text with Japanese encoding detection, images, hex dumps and archive
  listings, and create or extract zip, 7z, tar.gz and tar.xz archives,
  including password-protected ones. Damaged archives are extracted as far

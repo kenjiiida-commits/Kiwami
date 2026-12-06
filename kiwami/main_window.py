@@ -35,9 +35,10 @@ from .detect import (
     inspect,
     name_with_extension,
 )
-from . import nautilus, packer
+from . import nautilus, packer, renamer
 from .dialogs import (
     BulkFixDialog,
+    BulkRenameDialog,
     CompressDialog,
     HistoryDialog,
     ModeDialog,
@@ -548,7 +549,35 @@ class MainWindow(QMainWindow):
             reason = str(error)
         QMessageBox.warning(self, APP_NAME, f"{message}\n{reason}")
 
+    def _selected_in_order(self):
+        """選んでいるファイル・フォルダーを、一覧に並んでいる順に返す。"""
+        items = sorted(self.list.selectedItems(), key=self.list.indexOfTopLevelItem)
+        infos = [self.infos.get(i.data(0, PATH_ROLE)) for i in items]
+        return [i.path for i in infos if i is not None and i.kind in ("file", "dir", "symlink")
+                and os.path.lexists(i.path)]
+
+    def bulk_rename_selected(self):
+        paths = self._selected_in_order()
+        if not paths:
+            info = self._fresh_current()
+            paths = [info.path] if info is not None else []
+        if not paths:
+            return
+        dialog = BulkRenameDialog(paths, self)
+        if dialog.exec() != BulkRenameDialog.Accepted:
+            return
+        result = renamer.execute(dialog.plan)
+        self.history.push(result.group)
+        for old, new in result.moved.items():
+            self._path_changed(old, new, select=False)
+        self._update_selection_buttons()
+        self._show_message(f"{len(result.moved)} 個の名前を変えました（「元に戻す」でまとめて戻せます）")
+        self._report_failures(f"{len(result.moved)} 個の名前を変えました。", result.failed)
+
     def rename_current(self):
+        if len(self.list.selectedItems()) > 1:
+            self.bulk_rename_selected()
+            return
         info = self._fresh_current()
         if info is None:
             return
@@ -903,6 +932,7 @@ class MainWindow(QMainWindow):
         view_action.setEnabled(info is not None and info.kind == "file")
         menu.addSeparator()
         menu.addAction("名前の変更…", self.rename_current)
+        menu.addAction("まとめてリネーム…（連番・置き換え・日時・ランダム）", self.bulk_rename_selected)
         mode_action = menu.addAction("属性の変更…", self.change_mode_current)
         times_action = menu.addAction("日時の変更…", self.change_times_current)
         if info is not None and info.kind in ("symlink", "missing"):
@@ -943,8 +973,11 @@ class MainWindow(QMainWindow):
         multi = count > 1
         self.select_all_button.setEnabled(total > 0)
         self.select_all_button.setText("選択を解除" if total > 1 and count == total else "すべて選択")
-        self.rename_button.setEnabled(not multi and self._current_info() is not None
-                                      and self._current_info().kind != "missing")
+        current = self._current_info()
+        self.rename_button.setEnabled(multi or (current is not None and current.kind != "missing"))
+        self.rename_button.setText(f"名前変更（{count}）" if multi else "名前変更")
+        self.rename_button.setToolTip("選んだものの名前をまとめて変えます（連番・置き換え・日時・ランダム）"
+                                      if multi else "名前を変える（F2）。右クリックの「まとめてリネーム」もあります")
         self.mode_button.setText(f"属性（{count}）" if multi else "属性")
         self.times_button.setText(f"日時（{count}）" if multi else "日時")
         n = len(self._bulk_candidates())

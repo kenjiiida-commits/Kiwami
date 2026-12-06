@@ -3,7 +3,7 @@
 import os
 
 from PySide6.QtCore import QDateTime, Qt
-from PySide6.QtGui import QRegularExpressionValidator
+from PySide6.QtGui import QColor, QRegularExpressionValidator
 from PySide6.QtCore import QRegularExpression
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -544,3 +544,240 @@ def about_text():
         "<p>作者：飯田顕治<br>ライセンス：MIT<br>"
         "<a href='https://github.com/kenjiiida-commits/Kiwami'>https://github.com/kenjiiida-commits/Kiwami</a></p>"
     )
+
+
+# ------------------------------------------------------------------ まとめてリネーム
+
+class BulkRenameDialog(QDialog):
+    """やり方を選ぶと、変更前後の一覧がその場で変わる。「変更」で self.plan のとおりに変える。"""
+
+    MODES = [
+        ("number", "連番（写真_001、写真_002 …）"),
+        ("replace", "文字の置き換え"),
+        ("affix", "前後に文字を付け足す"),
+        ("date", "撮影日時で名前を付ける"),
+        ("random", "ランダムな名前"),
+    ]
+
+    def __init__(self, paths, parent=None):
+        import re as _re
+
+        from PySide6.QtWidgets import QSpinBox, QStackedWidget, QTreeWidget
+
+        from . import exifdate, renamer
+        from .detect import split_name
+
+        super().__init__(parent)
+        self.renamer = renamer
+        self.paths = paths
+        self.plan = []
+        self._taken_cache = {}
+        self._exifdate = exifdate
+        self._rng_seed = 0
+        self.setWindowTitle("まとめてリネーム")
+        self.resize(780, 620)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"{len(paths)} 個の名前をまとめて変えます。"))
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("やり方："))
+        self.mode = QComboBox()
+        for key, label in self.MODES:
+            self.mode.addItem(label, key)
+        top.addWidget(self.mode, 1)
+        layout.addLayout(top)
+
+        self.stack = QStackedWidget()
+        layout.addWidget(self.stack)
+
+        def page():
+            w = QWidget()
+            g = QGridLayout(w)
+            g.setContentsMargins(0, 4, 0, 4)
+            g.setColumnStretch(0, 0)
+            g.setColumnStretch(1, 1)
+            g.setColumnStretch(3, 1)
+            g.setAlignment(Qt.AlignTop)
+            self.stack.addWidget(w)
+            return g
+
+        # 連番
+        first_stem = split_name(os.path.basename(paths[0].rstrip("/")))[0] if paths else ""
+        guess = _re.sub(r"[\s_\-.]*\d+$", "", first_stem) or "ファイル"
+        g = page()
+        g.addWidget(QLabel("名前："), 0, 0)
+        self.base = QLineEdit(guess)
+        g.addWidget(self.base, 0, 1, 1, 3)
+        g.addWidget(QLabel("区切り："), 1, 0)
+        self.sep = QLineEdit("_")
+        self.sep.setMaximumWidth(60)
+        g.addWidget(self.sep, 1, 1)
+        self.number_first = QCheckBox("番号を前にする")
+        g.addWidget(self.number_first, 1, 2, 1, 2)
+        g.addWidget(QLabel("始まりの番号："), 2, 0)
+        self.start = QSpinBox()
+        self.start.setRange(0, 9999999)
+        self.start.setValue(1)
+        g.addWidget(self.start, 2, 1)
+        g.addWidget(QLabel("桁数："), 2, 2)
+        self.digits = QSpinBox()
+        self.digits.setRange(1, 8)
+        self.digits.setValue(3)
+        g.addWidget(self.digits, 2, 3)
+        g.addWidget(QLabel("番号を振る順："), 3, 0)
+        self.order = QComboBox()
+        for key, label in renamer.ORDERS.items():
+            self.order.addItem(label, key)
+        g.addWidget(self.order, 3, 1, 1, 3)
+
+        # 置き換え
+        g = page()
+        g.addWidget(QLabel("探す文字："), 0, 0)
+        self.find = QLineEdit()
+        self.find.setPlaceholderText("例：IMG_")
+        g.addWidget(self.find, 0, 1)
+        g.addWidget(QLabel("置き換える文字："), 1, 0)
+        self.repl = QLineEdit()
+        self.repl.setPlaceholderText("例：旅行_　（空にすると、探す文字を消します）")
+        g.addWidget(self.repl, 1, 1)
+        self.case = QCheckBox("大文字と小文字を区別する")
+        self.case.setChecked(True)
+        g.addWidget(self.case, 2, 1)
+
+        # 付け足し
+        g = page()
+        g.addWidget(QLabel("前に付ける："), 0, 0)
+        self.prefix = QLineEdit()
+        self.prefix.setPlaceholderText("例：2026年_")
+        g.addWidget(self.prefix, 0, 1)
+        g.addWidget(QLabel("後ろに付ける："), 1, 0)
+        self.suffix = QLineEdit()
+        self.suffix.setPlaceholderText("例：_済（拡張子の前に付きます）")
+        g.addWidget(self.suffix, 1, 1)
+
+        # 撮影日時
+        g = page()
+        g.addWidget(QLabel("名前の形："), 0, 0)
+        self.date_fmt = QComboBox()
+        for fmt, example in renamer.DATE_FORMATS:
+            self.date_fmt.addItem(example, fmt)
+        g.addWidget(self.date_fmt, 0, 1)
+        self.fallback = QCheckBox("撮影日時が記録されていないものは、更新日時を使う")
+        self.fallback.setChecked(True)
+        g.addWidget(self.fallback, 1, 1)
+        note = QLabel("同じ秒に撮った写真には「_2」「_3」を付けて、名前がぶつからないようにします。")
+        note.setStyleSheet("color: palette(placeholder-text);")
+        g.addWidget(note, 2, 1)
+
+        # ランダム
+        g = page()
+        g.addWidget(QLabel("長さ："), 0, 0)
+        self.length = QSpinBox()
+        self.length.setRange(4, 64)
+        self.length.setValue(12)
+        g.addWidget(self.length, 0, 1)
+        g.addWidget(QLabel("使う文字："), 1, 0)
+        self.charset = QComboBox()
+        for key, (label, _) in renamer.CHARSETS.items():
+            self.charset.addItem(label, key)
+        g.addWidget(self.charset, 1, 1)
+        reroll = QPushButton("別の名前で作り直す")
+        reroll.clicked.connect(self._reroll)
+        g.addWidget(reroll, 2, 1)
+        note = QLabel("元の名前がわからなくなるので、人に渡すときなどに使えます（「元に戻す」で戻せます）。")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(placeholder-text);")
+        g.addWidget(note, 3, 1)
+
+        self.keep_ext = QCheckBox("拡張子はそのまま残す")
+        self.keep_ext.setChecked(True)
+        layout.addWidget(self.keep_ext)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["今の名前", "新しい名前", "補足"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 250)
+        self.tree.setColumnWidth(1, 270)
+        layout.addWidget(self.tree, 1)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = buttons.button(QDialogButtonBox.Ok)
+        self.ok.setText("変更")
+        buttons.button(QDialogButtonBox.Cancel).setText("やめる")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        for w in (self.base, self.sep, self.find, self.repl, self.prefix, self.suffix):
+            w.textChanged.connect(self._update)
+        for w in (self.start, self.digits, self.length):
+            w.valueChanged.connect(self._update)
+        for w in (self.order, self.date_fmt, self.charset):
+            w.currentIndexChanged.connect(self._update)
+        for w in (self.number_first, self.case, self.fallback, self.keep_ext):
+            w.toggled.connect(self._update)
+        self._mode_changed()
+
+    def _taken(self, path):
+        # 撮影日時は読むのに時間がかかるので、1回だけ読んで覚えておく
+        if path not in self._taken_cache:
+            self._taken_cache[path] = self._exifdate.taken_at(path)
+        return self._taken_cache[path]
+
+    def _mode_changed(self):
+        self.stack.setCurrentIndex(self.mode.currentIndex())
+        self._update()
+
+    def _reroll(self):
+        self._rng_seed += 1
+        self._update()
+
+    def rule(self):
+        r = self.renamer
+        return r.Rule(
+            mode=self.mode.currentData(), keep_ext=self.keep_ext.isChecked(), order=self.order.currentData(),
+            base=self.base.text(), start=self.start.value(), digits=self.digits.value(), sep=self.sep.text(),
+            number_first=self.number_first.isChecked(),
+            find=self.find.text(), repl=self.repl.text(), case_sensitive=self.case.isChecked(),
+            prefix=self.prefix.text(), suffix=self.suffix.text(),
+            date_fmt=self.date_fmt.currentData(), fallback_mtime=self.fallback.isChecked(),
+            length=self.length.value(), charset=self.charset.currentData(),
+        )
+
+    def _update(self):
+        from PySide6.QtWidgets import QTreeWidgetItem
+
+        rule = self.rule()
+        if rule.mode != "number":
+            rule.order = "taken" if rule.mode == "date" else "list"
+        import random as _random
+        rng = _random.Random(f"{id(self)}-{self._rng_seed}")
+        self.plan = self.renamer.make_plan(self.paths, rule, rng=rng, taken=self._taken)
+        self.tree.clear()
+        changes = problems = 0
+        for it in self.plan:
+            row = QTreeWidgetItem([it.old, it.new if not it.problem else "（変更しません）", it.problem or it.note])
+            row.setToolTip(0, it.path)
+            if it.problem:
+                problems += 1
+                for col in range(3):
+                    row.setForeground(col, QColor("#c62828"))
+            elif not it.changes:
+                for col in range(3):
+                    row.setForeground(col, self.palette().placeholderText())
+                row.setText(2, "名前は変わりません")
+            else:
+                changes += 1
+            self.tree.addTopLevelItem(row)
+        text = f"変更するもの：{changes} 個"
+        if problems:
+            text += f"　／　赤字の {problems} 個は、理由のとおり変更しません"
+        unchanged = len(self.plan) - changes - problems
+        if unchanged:
+            text += f"　／　名前が変わらないもの：{unchanged} 個"
+        self.summary.setText(text)
+        self.ok.setEnabled(changes > 0)
