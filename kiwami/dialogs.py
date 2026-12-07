@@ -665,7 +665,7 @@ class BulkRenameDialog(QDialog):
 
         from PySide6.QtWidgets import QSpinBox, QStackedWidget, QTreeWidget
 
-        from . import exifdate, renamer
+        from . import mediainfo, renamer
         from .detect import split_name
 
         super().__init__(parent)
@@ -673,7 +673,7 @@ class BulkRenameDialog(QDialog):
         self.paths = paths
         self.plan = []
         self._taken_cache = {}
-        self._exifdate = exifdate
+        self._media = mediainfo
         self._rng_seed = 0
         self.setWindowTitle("まとめてリネーム")
         self.resize(780, 620)
@@ -826,7 +826,7 @@ class BulkRenameDialog(QDialog):
     def _taken(self, path):
         # 撮影日時は読むのに時間がかかるので、1回だけ読んで覚えておく
         if path not in self._taken_cache:
-            self._taken_cache[path] = self._exifdate.taken_at(path)
+            self._taken_cache[path] = self._media.taken_at(path)
         return self._taken_cache[path]
 
     def _mode_changed(self):
@@ -1449,3 +1449,58 @@ class SplitDialog(QDialog):
             self.preview.setText(f"{n:,} 個に分かれます（1つ {self.format_size(size)}、"
                                  f"最後だけ {self.format_size(last)}）")
             self.ok.setEnabled(True)
+
+
+# ------------------------------------------------------------------ 写真・動画の詳しい情報
+
+class MediaInfoDialog(QDialog):
+    def __init__(self, path, info, parent=None):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices, QGuiApplication
+
+        super().__init__(parent)
+        self.setWindowTitle("写真・動画の詳しい情報")
+        self.setMinimumWidth(460)
+        layout = QVBoxLayout(self)
+        title = QLabel(os.path.basename(path))
+        title.setTextFormat(Qt.PlainText)
+        title.setWordWrap(True)
+        title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+        grid = QGridLayout()
+        rows = info.rows()
+        for r, (label, value) in enumerate(rows):
+            grid.addWidget(QLabel(label + "："), r, 0, Qt.AlignRight | Qt.AlignTop)
+            v = QLabel(value)
+            v.setTextFormat(Qt.PlainText)
+            v.setWordWrap(True)
+            v.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            grid.addWidget(v, r, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        if not rows:
+            layout.addWidget(QLabel("撮影日時やカメラなどの記録は見つかりませんでした。"))
+        if info.kind == "photo" and info.taken is None and rows:
+            note = QLabel("撮影日時は記録されていません（まとめてリネームでは更新日時を使えます）。")
+            note.setStyleSheet("color: palette(placeholder-text);")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+
+        buttons = QHBoxLayout()
+        if info.has_location:
+            show_map = QPushButton("地理院地図で見る")
+            show_map.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(info.map_url())))
+            copy = QPushButton("座標をコピー")
+            copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(f"{info.lat:.6f}, {info.lon:.6f}"))
+            buttons.addWidget(show_map)
+            buttons.addWidget(copy)
+        buttons.addStretch(1)
+        close = QPushButton("閉じる")
+        close.clicked.connect(self.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        if info.has_location:
+            privacy = QLabel("※ 撮影場所が記録された写真を人に渡すと、場所も伝わります。")
+            privacy.setStyleSheet("color: palette(placeholder-text);")
+            privacy.setWordWrap(True)
+            layout.addWidget(privacy)

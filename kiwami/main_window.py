@@ -40,7 +40,7 @@ from .detect import (
     inspect,
     name_with_extension,
 )
-from . import archive, convert, hashing, nautilus, packer, renamer, splitjoin, textenc
+from . import archive, convert, hashing, mediainfo, nautilus, packer, renamer, splitjoin, textenc
 from .trash import TrashOp, move_to_trash
 from .dialogs import (
     BulkFixDialog,
@@ -49,6 +49,7 @@ from .dialogs import (
     ConvertDialog,
     DuplicatesDialog,
     HashDialog,
+    MediaInfoDialog,
     CompressDialog,
     HistoryDialog,
     ModeDialog,
@@ -217,6 +218,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("kenjiiida", "kiwami")
         self.db = TypeDB()
         self.infos = {}  # path -> FileInfo
+        self._media_cache = {}  # path -> (更新日時, MediaInfo)
         self.items = {}  # path -> 一覧の行
         self.history = History()
         self.recent = RecentFiles()
@@ -357,6 +359,7 @@ class MainWindow(QMainWindow):
             ("size", "大きさ"),
             ("mtime", "更新日時"),
             ("mode", "属性"),
+            ("media", "撮影情報"),
             ("type", "中身の種類"),
             ("description", "詳しい説明"),
             ("mime", "MIME"),
@@ -1059,6 +1062,8 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         view_action = menu.addAction("中身を見る", self.view_current)
         view_action.setEnabled(info is not None and info.kind == "file")
+        if info is not None and info.kind == "file" and info.mime.startswith(("image/", "video/")):
+            menu.addAction("写真・動画の詳しい情報（撮影日時・カメラ・場所）", self.show_media_info)
         exists = info is not None and info.kind != "missing"
         open_action = menu.addAction("いつものアプリで開く", self.open_with_default)
         open_action.setEnabled(exists)
@@ -1260,6 +1265,40 @@ class MainWindow(QMainWindow):
             self._update_count()
         self._show_message(f"{len(ops)} 個をゴミ箱へ移しました（「元に戻す」で戻せます）")
         self._report_failures(f"{len(ops)} 個をゴミ箱へ移しました。", failed)
+
+    # ---- 写真・動画の情報 ----
+    def _media_for(self, info):
+        """写真・動画なら MediaInfo（覚えておいて、同じファイルは読み直さない）。"""
+        if info is None or info.kind != "file" or info.error:
+            return None
+        if not (info.mime.startswith(("image/", "video/")) or info.mime in ("application/octet-stream",)):
+            return None
+        key = info.mtime
+        cached = self._media_cache.get(info.path)
+        if cached and cached[0] == key:
+            return cached[1]
+        media = mediainfo.read(info.path)
+        if media is not None and media.kind == "photo" and not media.width:
+            from PySide6.QtGui import QImageReader
+            reader = QImageReader(info.path)
+            reader.setAutoTransform(True)
+            size = reader.size()
+            if size.isValid():
+                media.width, media.height = size.width(), size.height()
+                if media.orientation in (5, 6, 7, 8):
+                    media.width, media.height = media.height, media.width
+        if len(self._media_cache) > 2000:
+            self._media_cache.clear()
+        self._media_cache[info.path] = (key, media)
+        return media
+
+    def show_media_info(self):
+        info = self._fresh_current()
+        media = self._media_for(info)
+        if media is None:
+            self._show_message("写真・動画の情報は見つかりませんでした")
+            return
+        MediaInfoDialog(info.path, media, self).exec()
 
     # ---- 文字コードの変換・分割・結合 ----
     def _is_text_path(self, path):
@@ -1581,6 +1620,8 @@ class MainWindow(QMainWindow):
         f["folder"].setText(os.path.dirname(info.path))
         f["size"].setText(format_size(info.size) if info.kind == "file" else "")
         f["mtime"].setText(info.mtime.strftime("%Y-%m-%d %H:%M:%S") if info.mtime else "")
+        media = self._media_for(info)
+        f["media"].setText(media.summary() if media else "")
         f["mode"].setText(
             f"{format_mode(info.mode)}　{info.owner}:{info.group}" if info.mtime and info.kind != "symlink" else ""
         )
@@ -1593,7 +1634,9 @@ class MainWindow(QMainWindow):
             if info.from_signature:
                 text += "　※辞書の先頭バイト列で判別"
             f["type"].setText(text)
-        f["description"].setText(info.description)
+        f["description"].setText(info.description if len(info.description) <= 100
+                                 else info.description[:99] + "…")
+        f["description"].setToolTip(info.description if len(info.description) > 100 else "")
         f["mime"].setText(info.mime)
         is_text = info.mime.startswith("text/") or info.status == OK_TEXT
         f["encoding"].setText(info.encoding if is_text else "")

@@ -19,7 +19,7 @@ import string
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from . import exifdate
+from . import mediainfo
 from .detect import split_name
 from .fileops import GroupOp, check_name, rename
 
@@ -101,7 +101,7 @@ def _natural_key(name):
     return [(0, int(t), "") if t.isdigit() else (1, 0, t.casefold()) for t in re.split(r"(\d+)", name)]
 
 
-def ordered(paths, order, taken=exifdate.taken_at):
+def ordered(paths, order, taken=mediainfo.taken_at):
     if order == "name":
         return sorted(paths, key=lambda p: _natural_key(os.path.basename(p)))
     if order == "mtime":
@@ -111,7 +111,7 @@ def ordered(paths, order, taken=exifdate.taken_at):
     return list(paths)
 
 
-def make_plan(paths, rule, rng=None, taken=exifdate.taken_at):
+def make_plan(paths, rule, rng=None, taken=mediainfo.taken_at):
     """変更前後の一覧（PlanItem の並び）を作る。ファイルはまだ変えない。"""
     rng = rng or secrets.SystemRandom()
     items = []

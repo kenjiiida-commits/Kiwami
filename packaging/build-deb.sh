@@ -101,7 +101,7 @@ Architecture: all
 Installed-Size: $SIZE
 Depends: python3 (>= 3.12), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, libmagic1t64 | libmagic1
 Recommends: python3-pyside6.qtnetwork, 7zip, qt6-qpa-plugins
-Suggests: unrar, qt6-image-formats-plugins
+Suggests: unrar, qt6-image-formats-plugins, ffmpeg
 Maintainer: $MAINTAINER
 Homepage: https://github.com/kenjiiida-commits/Kiwami
 Description: small window that identifies file types and fixes extensions
@@ -115,7 +115,9 @@ Description: small window that identifies file types and fixes extensions
  permissions and timestamps, and move files to the trash (all with undo).
  The list can be filtered and sorted. It can show hash values (with a
  check against a pasted value), compare two files, and find files with
- identical content. It converts text encodings (Shift_JIS to UTF-8 and
+ identical content. It reads photo and video details (capture date,
+ camera, exposure, location, duration) from JPEG, HEIC, MP4 and MOV, and
+ can rename by capture date. It converts text encodings (Shift_JIS to UTF-8 and
  line endings, with undo) and splits large files into pieces and joins
  them again with a checksum. It can also show text with
  Japanese encoding detection, images, hex dumps and archive listings,
