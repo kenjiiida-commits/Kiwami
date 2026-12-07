@@ -40,11 +40,14 @@ from .detect import (
     inspect,
     name_with_extension,
 )
-from . import archive, nautilus, packer, renamer
+from . import archive, hashing, nautilus, packer, renamer, textenc
 from .trash import TrashOp, move_to_trash
 from .dialogs import (
     BulkFixDialog,
     BulkRenameDialog,
+    CompareDialog,
+    DuplicatesDialog,
+    HashDialog,
     CompressDialog,
     HistoryDialog,
     ModeDialog,
@@ -378,6 +381,8 @@ class MainWindow(QMainWindow):
         history_button.clicked.connect(self.show_history)
         more_button = QPushButton("その他")
         more_menu = QMenu(more_button)
+        more_menu.addAction("同じ中身のファイルを探す（フォルダーを選んで）…",
+                            lambda: self.find_duplicates(from_folder=True))
         more_menu.addAction("自分用の辞書を開く…", self.open_user_dict)
         self.nautilus_action = more_menu.addAction("ファイル画面の右クリックに登録する")
         self.nautilus_action.setCheckable(True)
@@ -894,9 +899,6 @@ class MainWindow(QMainWindow):
         paths = self._selected_paths()
         if not paths:
             return
-        if len({os.path.dirname(p.rstrip("/")) for p in paths}) != 1:
-            QMessageBox.warning(self, APP_NAME, "同じフォルダーにあるものだけ、まとめて圧縮できます。")
-            return
         dialog = CompressDialog(paths, self)
         if dialog.exec() != CompressDialog.Accepted:
             return
@@ -1059,6 +1061,15 @@ class MainWindow(QMainWindow):
         menu.addAction("場所（パス）をコピー（Ctrl+C）", self.copy_paths)
         menu.addAction("名前をコピー", self.copy_names)
         menu.addSeparator()
+        files = [p for p in self._chosen_paths() if os.path.isfile(p) and not os.path.islink(p)]
+        hash_action = menu.addAction("ハッシュ値を調べる", self.show_hashes)
+        hash_action.setEnabled(bool(files))
+        compare_action = menu.addAction("2つを比べる", self.compare_two)
+        compare_action.setEnabled(len(files) == 2)
+        if len(files) != 2:
+            compare_action.setText("2つを比べる（ファイルを2つ選んだとき）")
+        menu.addAction("同じ中身のファイルを探す", lambda: self.find_duplicates(from_folder=False))
+        menu.addSeparator()
         menu.addAction("名前の変更…", self.rename_current)
         menu.addAction("まとめてリネーム…（連番・置き換え・日時・ランダム）", self.bulk_rename_selected)
         mode_action = menu.addAction("属性の変更…", self.change_mode_current)
@@ -1207,10 +1218,12 @@ class MainWindow(QMainWindow):
             self._show_message(f"{len(paths)} 個の名前をコピーしました")
 
     def trash_selected(self):
-        paths = [p for p in self._chosen_paths() if os.path.lexists(p)]
+        self._trash_paths([p for p in self._chosen_paths() if os.path.lexists(p)])
+
+    def _trash_paths(self, paths):
         if not paths:
             return
-        what = f"「{os.path.basename(paths[0])}」" if len(paths) == 1 else f"選んだ {len(paths)} 個"
+        what = f"「{os.path.basename(paths[0])}」" if len(paths) == 1 else f"{len(paths)} 個"
         answer = QMessageBox.question(
             self, APP_NAME,
             f"{what}をゴミ箱へ移します。\n\nゴミ箱から復元するか、「元に戻す」（Ctrl+Z）で戻せます。",
@@ -1234,6 +1247,92 @@ class MainWindow(QMainWindow):
             self._update_count()
         self._show_message(f"{len(ops)} 個をゴミ箱へ移しました（「元に戻す」で戻せます）")
         self._report_failures(f"{len(ops)} 個をゴミ箱へ移しました。", failed)
+
+    # ---- ハッシュ値・比較・同じ中身 ----
+    def _chosen_files(self):
+        return [p for p in self._chosen_paths() if os.path.isfile(p) and not os.path.islink(p)]
+
+    def show_hashes(self):
+        paths = self._chosen_files()
+        if not paths:
+            self._show_message("ハッシュ値を調べられるのはファイルだけです")
+            return
+        results, error = run_job(self, f"ハッシュ値を計算しています（{len(paths)} 個）",
+                                 lambda progress, cancel: hashing.hash_files(paths, progress, cancel))
+        if isinstance(error, hashing.Cancelled):
+            self._show_message("ハッシュ値の計算を中止しました")
+            return
+        if error is not None:
+            self._report_error("ハッシュ値を計算できませんでした。", error)
+            return
+        HashDialog(results, self).exec()
+
+    def compare_two(self):
+        paths = self._chosen_files()
+        if len(paths) != 2:
+            QMessageBox.information(self, APP_NAME, "比べるファイルを2つ選んでください（Ctrl を押しながらクリック）。")
+            return
+        a, b = paths
+        result, error = run_job(self, "2つのファイルを比べています",
+                                lambda progress, cancel: hashing.compare_files(a, b, progress, cancel))
+        if isinstance(error, hashing.Cancelled):
+            return
+        if error is not None:
+            self._report_error("比べられませんでした。", error)
+            return
+        texts = None
+        infos = [inspect(p, self.db) for p in paths]
+        is_text = all(i.mime.startswith("text/") or i.status == OK_TEXT or i.mime == "application/json"
+                      for i in infos)
+        if not result.same and is_text and max(result.size_a, result.size_b) <= CompareDialog.MAX_TEXT:
+            texts = []
+            for p in paths:
+                with open(p, "rb") as f:
+                    data = f.read()
+                texts.append(textenc.decode(data, textenc.detect(data)))
+        CompareDialog(a, b, result, texts, self).exec()
+
+    def find_duplicates(self, from_folder=False):
+        if from_folder:
+            folder = QFileDialog.getExistingDirectory(self, "同じ中身のファイルを探すフォルダーを選ぶ",
+                                                      os.path.expanduser("~"))
+            if not folder:
+                return
+            roots = [folder]
+        else:
+            roots = self._selected_in_order() if len(self._sel()) > 0 else []
+            if len(roots) <= 1 and not any(os.path.isdir(r) for r in roots):
+                # 選んでいない（1つだけ）ときは、一覧に見えているもの全部から探す
+                roots = [self.infos[i.data(0, PATH_ROLE)].path for i in self._visible_items()
+                         if i.data(0, PATH_ROLE) in self.infos]
+            if not roots:
+                return
+
+        def work(progress, cancel):
+            progress(None, "ファイルを集めています")
+            files = hashing.collect_files(roots, cancel=cancel)
+            return len(files), hashing.find_duplicates(files, progress, cancel)
+
+        result, error = run_job(self, "同じ中身のファイルを探しています", work)
+        if isinstance(error, hashing.Cancelled):
+            self._show_message("探すのを中止しました")
+            return
+        if error is not None:
+            self._report_error("探せませんでした。", error)
+            return
+        count, groups = result
+        if not groups:
+            QMessageBox.information(self, APP_NAME,
+                                    f"同じ中身のファイルは見つかりませんでした（{count:,} 個を調べました）。")
+            return
+        dialog = DuplicatesDialog(groups, self)
+        if dialog.exec() != DuplicatesDialog.Accepted or dialog.action is None:
+            return
+        action, paths = dialog.action
+        if action == "trash":
+            self._trash_paths(paths)
+        else:
+            self.add_paths(paths, remember=False)
 
     def toggle_select_all(self):
         total = len(self._visible_items())

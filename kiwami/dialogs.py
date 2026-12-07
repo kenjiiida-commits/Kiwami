@@ -282,12 +282,39 @@ class CompressDialog(QDialog):
         self.name = QLineEdit()
         self.name.setMinimumWidth(320)
         grid.addWidget(self.name, 1, 1)
+        grid.addWidget(QLabel("保存先："), 2, 0)
+        dest_row = QHBoxLayout()
+        self.dest = QLineEdit(os.path.dirname(os.path.abspath(paths[0].rstrip("/"))))
+        dest_row.addWidget(self.dest, 1)
+        choose = QPushButton("選ぶ…")
+        choose.clicked.connect(self._choose_dest)
+        dest_row.addWidget(choose)
+        grid.addLayout(dest_row, 2, 1)
+        grid.addWidget(QLabel("入れる種類："), 3, 0)
+        kind_row = QHBoxLayout()
+        self.kind = QComboBox()
+        for key, (label, _) in packer.KINDS.items():
+            self.kind.addItem(label, key)
+        kind_row.addWidget(self.kind)
+        self.custom_exts = QLineEdit()
+        self.custom_exts.setPlaceholderText("例：jpg, png, heic")
+        kind_row.addWidget(self.custom_exts, 1)
+        grid.addLayout(kind_row, 3, 1)
         layout.addLayout(grid)
-        where = QLabel(f"保存先：{os.path.dirname(paths[0].rstrip('/'))}（同じ名前があれば番号を付けます）")
+        base = packer.common_base(paths)
+        folders = {os.path.dirname(os.path.abspath(p.rstrip("/"))) for p in paths}
+        hint = "同じ名前があれば番号を付けます。"
+        if len(folders) > 1:
+            hint = (f"違うフォルダーのものは、「{base}」から下の元のフォルダー構成のまま入れます。" + hint)
+        where = QLabel(hint)
         where.setTextFormat(Qt.PlainText)
         where.setWordWrap(True)
         where.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(where)
+        self.summary = QLabel("")
+        self.summary.setTextFormat(Qt.PlainText)
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
 
         self.use_pw = QCheckBox("パスワードを付ける")
         layout.addWidget(self.use_pw)
@@ -335,7 +362,73 @@ class CompressDialog(QDialog):
         for w in (self.name, self.pw1, self.pw2):
             w.textChanged.connect(self._validate)
         self.use_pw.toggled.connect(self._update_pw)
+        self.dest.textChanged.connect(self._validate)
+        self.kind.currentIndexChanged.connect(self._kind_changed)
+        self.custom_exts.textChanged.connect(self._kind_changed)
+        self._count_gen = 0
+        self._counted = None  # (数, 大きさ) 。数え終わるまで None
+        from PySide6.QtCore import QObject, QTimer, Signal
+
+        class _Bridge(QObject):
+            done = Signal(int, int, int)  # 世代, 数, 大きさ
+
+        self._bridge = _Bridge()
+        self._bridge.done.connect(self._counted_done)
+        self._count_timer = QTimer(self)
+        self._count_timer.setSingleShot(True)
+        self._count_timer.setInterval(300)
+        self._count_timer.timeout.connect(self._start_count)
         self._format_changed()
+        self._kind_changed()
+
+    def _choose_dest(self):
+        from PySide6.QtWidgets import QFileDialog
+
+        folder = QFileDialog.getExistingDirectory(self, "保存先のフォルダーを選ぶ", self.dest.text())
+        if folder:
+            self.dest.setText(folder)
+
+    def exts(self):
+        return self.packer.kind_exts(self.kind.currentData(), self.custom_exts.text())
+
+    def _kind_changed(self):
+        self.custom_exts.setVisible(self.kind.currentData() == "custom")
+        self._counted = None
+        self.summary.setText("入るものを数えています…")
+        self._count_timer.start()
+        self._validate()
+
+    def _start_count(self):
+        import threading
+
+        self._count_gen += 1
+        gen, paths, exts = self._count_gen, list(self.paths), self.exts()
+        bridge = self._bridge
+
+        def work():
+            try:
+                count, total = self.packer.summarize(paths, exts)
+            except Exception:
+                count, total = -1, 0
+            try:
+                bridge.done.emit(gen, count, total)
+            except RuntimeError:
+                pass  # 数え終わる前に窓が閉じられた
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _counted_done(self, gen, count, total):
+        if gen != self._count_gen:
+            return  # 古い数え直しの結果
+        from .detect import format_size
+
+        self._counted = (count, total)
+        if count < 0:
+            self.summary.setText("入るものを数えられませんでした")
+        else:
+            label = self.kind.currentText() if self.kind.currentData() != "all" else "ファイル"
+            self.summary.setText(f"入るもの：{label} {count:,} 個・合計 {format_size(total)}")
+        self._validate()
 
     def _toggle_show(self, on):
         mode = QLineEdit.Normal if on else QLineEdit.Password
@@ -375,6 +468,12 @@ class CompressDialog(QDialog):
         from .fileops import check_name
 
         reason = check_name(self.name.text())
+        if not reason and not os.path.isdir(self.dest.text()):
+            reason = "保存先のフォルダーが見つかりません"
+        if not reason and self.kind.currentData() == "custom" and not self.exts():
+            reason = "入れる拡張子を書いてください（例：jpg, png）"
+        if not reason and self._counted is not None and self._counted[0] == 0:
+            reason = "選んだ種類のファイルが見つかりません"
         if not reason and self.use_pw.isChecked():
             p1, p2 = self.pw1.text(), self.pw2.text()
             if not p1:
@@ -394,6 +493,8 @@ class CompressDialog(QDialog):
             "password": self.pw1.text() if use else None,
             "zip_crypto": bool(self.zip_method.currentData()) if use else False,
             "hide_names": self.hide_names.isChecked() if use else False,
+            "dest": self.dest.text(),
+            "exts": self.exts(),
         }
 
 
@@ -781,3 +882,352 @@ class BulkRenameDialog(QDialog):
             text += f"　／　名前が変わらないもの：{unchanged} 個"
         self.summary.setText(text)
         self.ok.setEnabled(changes > 0)
+
+
+# ------------------------------------------------------------------ ハッシュ値
+
+class HashDialog(QDialog):
+    """ハッシュ値の表示。公開されている値を貼り付けると、合っているか確かめられる。"""
+
+    def __init__(self, results, parent=None):
+        from PySide6.QtGui import QFontDatabase
+        from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
+
+        from . import hashing
+
+        super().__init__(parent)
+        self.hashing = hashing
+        self.results = results
+        self.setWindowTitle("ハッシュ値")
+        self.resize(820, 420)
+        layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("方式："))
+        self.algo = QComboBox()
+        for a in hashing.ALGORITHMS:
+            self.algo.addItem(hashing.DISPLAY[a], a)
+        top.addWidget(self.algo)
+        top.addStretch(1)
+        layout.addLayout(top)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["名前", "ハッシュ値"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 220)
+        mono = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        for path, value in results:
+            item = QTreeWidgetItem([os.path.basename(path), ""])
+            item.setToolTip(0, path)
+            item.setFont(1, mono)
+            self.tree.addTopLevelItem(item)
+        self.tree.itemDoubleClicked.connect(lambda *_: self._copy_selected())
+        layout.addWidget(self.tree, 1)
+
+        check = QHBoxLayout()
+        check.addWidget(QLabel("比べる値："))
+        self.expected = QLineEdit()
+        self.expected.setPlaceholderText("公開されているハッシュ値をここに貼り付けると、合っているか確かめます")
+        check.addWidget(self.expected, 1)
+        layout.addLayout(check)
+        self.verdict = QLabel("")
+        self.verdict.setTextFormat(Qt.PlainText)
+        self.verdict.setWordWrap(True)
+        layout.addWidget(self.verdict)
+
+        row = QHBoxLayout()
+        copy_one = QPushButton("選んだ値をコピー")
+        copy_one.clicked.connect(self._copy_selected)
+        copy_all = QPushButton("すべてをコピー（sha256sum などの形）")
+        copy_all.clicked.connect(self._copy_all)
+        row.addWidget(copy_one)
+        row.addWidget(copy_all)
+        row.addStretch(1)
+        close = QPushButton("閉じる")
+        close.clicked.connect(self.accept)
+        row.addWidget(close)
+        layout.addLayout(row)
+
+        self.algo.currentIndexChanged.connect(self._show_values)
+        self.expected.textChanged.connect(self._check)
+        self._show_values()
+        if self.tree.topLevelItemCount():
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
+
+    def _value(self, i):
+        value = self.results[i][1]
+        return value.get(self.algo.currentData(), "") if isinstance(value, dict) else ""
+
+    def _show_values(self):
+        for i, (_, value) in enumerate(self.results):
+            item = self.tree.topLevelItem(i)
+            if isinstance(value, dict):
+                item.setText(1, value[self.algo.currentData()])
+            else:
+                item.setText(1, f"読めません：{value}")
+                item.setForeground(1, QColor("#c62828"))
+        self._check()
+
+    def _check(self):
+        text = self.expected.text()
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            item.setBackground(0, self.palette().base())
+            item.setBackground(1, self.palette().base())
+        if not text.strip():
+            self.verdict.setText("")
+            return
+        for i, (path, value) in enumerate(self.results):
+            if not isinstance(value, dict):
+                continue
+            algo = self.hashing.match_hash(text, value)
+            if algo:
+                if algo != self.algo.currentData():
+                    self.algo.blockSignals(True)
+                    self.algo.setCurrentIndex(self.algo.findData(algo))
+                    self.algo.blockSignals(False)
+                    self._show_values_only()
+                item = self.tree.topLevelItem(i)
+                for col in (0, 1):
+                    item.setBackground(col, QColor("#e8f5e9"))
+                self.tree.setCurrentItem(item)
+                self.verdict.setStyleSheet("color: #2e7d32; font-weight: bold;")
+                self.verdict.setText(f"✔ 「{os.path.basename(path)}」の {self.hashing.DISPLAY[algo]} と一致しました。"
+                                     "ファイルは壊れていません。")
+                return
+        guess = self.hashing.guess_algorithm(text)
+        self.verdict.setStyleSheet("color: #c62828; font-weight: bold;")
+        if not self.hashing.normalize_hash(text):
+            self.verdict.setText("✖ ハッシュ値として読めません（0〜9 と a〜f の文字だけのはずです）")
+        else:
+            kind = f"（{self.hashing.DISPLAY[guess]} の長さです）" if guess else ""
+            self.verdict.setText(f"✖ どのファイルの値とも一致しません{kind}。"
+                                 "ダウンロードが途中で切れたか、別のファイルかもしれません。")
+
+    def _show_values_only(self):
+        for i, (_, value) in enumerate(self.results):
+            if isinstance(value, dict):
+                self.tree.topLevelItem(i).setText(1, value[self.algo.currentData()])
+
+    def _copy_selected(self):
+        from PySide6.QtGui import QGuiApplication
+
+        item = self.tree.currentItem()
+        if item is not None and item.text(1) and not item.text(1).startswith("読めません"):
+            QGuiApplication.clipboard().setText(item.text(1))
+
+    def _copy_all(self):
+        from PySide6.QtGui import QGuiApplication
+
+        lines = [f"{v[self.algo.currentData()]}  {os.path.basename(p)}"
+                 for p, v in self.results if isinstance(v, dict)]
+        QGuiApplication.clipboard().setText("\n".join(lines) + "\n")
+
+
+# ------------------------------------------------------------------ 2つのファイルの比較
+
+class CompareDialog(QDialog):
+    MAX_TEXT = 2 * 1024 * 1024
+
+    def __init__(self, a, b, result, texts=None, parent=None):
+        """texts: 両方テキストなら (a の文字列, b の文字列)。違う行を表示する。"""
+        import difflib
+        import html
+
+        from PySide6.QtWidgets import QTextBrowser
+
+        from .detect import format_size
+
+        super().__init__(parent)
+        self.setWindowTitle("2つのファイルの比較")
+        self.resize(820, 560)
+        layout = QVBoxLayout(self)
+        for mark, path, size in (("A", a, result.size_a), ("B", b, result.size_b)):
+            label = QLabel(f"{mark}：{path}（{format_size(size)}）")
+            label.setTextFormat(Qt.PlainText)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+        verdict = QLabel()
+        verdict.setTextFormat(Qt.PlainText)
+        verdict.setWordWrap(True)
+        if result.same:
+            verdict.setStyleSheet("color: #2e7d32; font-weight: bold; font-size: 15px;")
+            verdict.setText("✔ 中身はまったく同じです")
+        else:
+            verdict.setStyleSheet("color: #c62828; font-weight: bold; font-size: 15px;")
+            where = result.first_diff
+            text = f"✖ 中身が違います。最初に違うのは先頭から {where:,} バイト目（16進で {where:X}）です"
+            if result.size_a != result.size_b:
+                text += "。大きさも違います"
+            verdict.setText(text)
+        layout.addWidget(verdict)
+
+        if texts is not None and not result.same:
+            ta, tb = texts
+            diff = list(difflib.unified_diff(ta.splitlines(), tb.splitlines(), "A", "B", lineterm="", n=2))
+            view = QTextBrowser()
+            from PySide6.QtGui import QFontDatabase
+            view.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+            rows = []
+            for line in diff[:5000]:
+                esc = html.escape(line)
+                if line.startswith("@@"):
+                    rows.append(f"<div style='color:#555; background:#eeeeee'>{esc}</div>")
+                elif line.startswith("+") and not line.startswith("+++"):
+                    rows.append(f"<div style='background:#e8f5e9'>{esc}</div>")
+                elif line.startswith("-") and not line.startswith("---"):
+                    rows.append(f"<div style='background:#ffebee'>{esc}</div>")
+                else:
+                    rows.append(f"<div>{esc or '&nbsp;'}</div>")
+            if len(diff) > 5000:
+                rows.append("<div>…（多すぎるので、ここまでにしています）</div>")
+            view.setHtml("<pre style='margin:0'>" + "".join(rows) + "</pre>" if rows else
+                         "（行の内容は同じで、改行や文字コードだけが違うようです）")
+            layout.addWidget(QLabel("違う行（赤：A だけにある行、緑：B だけにある行）："))
+            layout.addWidget(view, 1)
+        else:
+            layout.addStretch(1)
+
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.button(QDialogButtonBox.Close).setText("閉じる")
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
+
+
+# ------------------------------------------------------------------ 同じ中身のファイル
+
+class DuplicatesDialog(QDialog):
+    """同じ中身のファイルの組を見せ、チェックしたものをゴミ箱へ移す（または一覧に入れる）。"""
+
+    def __init__(self, groups, parent=None):
+        from datetime import datetime
+
+        from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
+
+        from .detect import format_size
+
+        super().__init__(parent)
+        self.groups = groups
+        self.action = None  # ("trash" | "add", [パス])
+        self.setWindowTitle("同じ中身のファイル")
+        self.resize(860, 560)
+        layout = QVBoxLayout(self)
+        wasted = sum(g.wasted for g in groups)
+        head = QLabel(f"中身がまったく同じファイルが {len(groups)} 組見つかりました。"
+                      f"1つずつ残せば {format_size(wasted)} 空きます。")
+        head.setWordWrap(True)
+        layout.addWidget(head)
+        note = QLabel("消してよいものにチェックを付けてください。ゴミ箱へ移すので、あとで戻せます。")
+        note.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(note)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["場所", "更新日時"])
+        self.tree.setColumnWidth(0, 620)
+        self._building = True
+        for n, g in enumerate(groups, 1):
+            parent_item = QTreeWidgetItem([f"組 {n}：{len(g.paths)} 個・各 {format_size(g.size)}", ""])
+            font = parent_item.font(0)
+            font.setBold(True)
+            parent_item.setFont(0, font)
+            self.tree.addTopLevelItem(parent_item)
+            for p in g.paths:
+                try:
+                    when = datetime.fromtimestamp(os.lstat(p).st_mtime).strftime("%Y-%m-%d %H:%M")
+                except OSError:
+                    when = ""
+                child = QTreeWidgetItem([p, when])
+                child.setCheckState(0, Qt.Unchecked)
+                child.setData(0, Qt.UserRole, p)
+                parent_item.addChild(child)
+            parent_item.setExpanded(True)
+        self._building = False
+        self.tree.itemChanged.connect(self._update)
+        layout.addWidget(self.tree, 1)
+
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        row = QHBoxLayout()
+        keep_old = QPushButton("1つ残して全部チェック（いちばん古いものを残す）")
+        keep_old.clicked.connect(self._keep_oldest)
+        clear = QPushButton("チェックを外す")
+        clear.clicked.connect(lambda: self._set_all(False))
+        row.addWidget(keep_old)
+        row.addWidget(clear)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        buttons = QHBoxLayout()
+        add = QPushButton("全部を一覧に入れる")
+        add.clicked.connect(self._add_to_list)
+        self.trash = QPushButton("チェックしたものをゴミ箱へ…")
+        self.trash.clicked.connect(self._trash)
+        close = QPushButton("閉じる")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(add)
+        buttons.addStretch(1)
+        buttons.addWidget(self.trash)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        self._update()
+
+    def _children(self):
+        for i in range(self.tree.topLevelItemCount()):
+            group = self.tree.topLevelItem(i)
+            yield group, [group.child(j) for j in range(group.childCount())]
+
+    def _set_all(self, on):
+        self._building = True
+        for _, children in self._children():
+            for c in children:
+                c.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+        self._building = False
+        self._update()
+
+    def _keep_oldest(self):
+        self._building = True
+        for _, children in self._children():
+            def mtime(item):
+                try:
+                    return os.lstat(item.data(0, Qt.UserRole)).st_mtime
+                except OSError:
+                    return float("inf")
+            oldest = min(children, key=mtime)
+            for c in children:
+                c.setCheckState(0, Qt.Unchecked if c is oldest else Qt.Checked)
+        self._building = False
+        self._update()
+
+    def checked(self):
+        return [c.data(0, Qt.UserRole) for _, children in self._children()
+                for c in children if c.checkState(0) == Qt.Checked]
+
+    def _all_checked_groups(self):
+        return [g for g, children in self._children() if all(c.checkState(0) == Qt.Checked for c in children)]
+
+    def _update(self, *_):
+        if self._building:
+            return
+        n = len(self.checked())
+        full = self._all_checked_groups()
+        if full:
+            self.status.setStyleSheet("color: #c62828;")
+            self.status.setText(f"組の全部にチェックが付いているところが {len(full)} 組あります。"
+                                "全部消すと、その中身がなくなってしまうので、1つは残してください。")
+            self.trash.setEnabled(False)
+        else:
+            self.status.setStyleSheet("")
+            self.status.setText(f"チェックしたもの：{n} 個")
+            self.trash.setEnabled(n > 0)
+
+    def _trash(self):
+        if self._all_checked_groups():
+            return
+        self.action = ("trash", self.checked())
+        self.accept()
+
+    def _add_to_list(self):
+        self.action = ("add", [p for g in self.groups for p in g.paths])
+        self.accept()

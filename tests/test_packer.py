@@ -206,11 +206,6 @@ class SafetyTest(Base):
             self.assertNotIn("資料/リンク", z.namelist())
         self.assertIn(os.path.join("資料", "リンク"), res.skipped)
 
-    def test_different_folders_refused(self):
-        root = self.make_tree()
-        with self.assertRaises(packer.PackError):
-            packer.create([os.path.join(root, "メモ.txt"), os.path.join(root, "サブ", "data.bin")], "a.zip", "zip")
-
     def test_cancel_extract_cleans_up(self):
         root = self.make_tree()
         arc = packer.create([root], "a.zip", "zip").path
@@ -261,6 +256,97 @@ class SafetyTest(Base):
         packer.create([root], "a.zip", "zip", progress=lambda f, t: seen.append(f))
         self.assertTrue(seen)
         self.assertAlmostEqual(seen[-1], 1.0)
+
+
+class MultiFolderAndKindTest(Base):
+    """違うフォルダーのものをまとめる・種類を絞る・保存先を選ぶ。"""
+
+    def make_spread(self):
+        for rel, data in (("写真/旅行/a.jpg", b"jpg"), ("写真/旅行/movie.mp4", b"mp4"), ("写真/b.PNG", b"png"),
+                          ("書類/見積.pdf", b"pdf"), ("書類/メモ.txt", b"txt"), ("書類/空/", None)):
+            path = os.path.join(self.dir, rel)
+            if data is None:
+                os.makedirs(path, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        return os.path.join(self.dir, "写真", "旅行", "a.jpg"), os.path.join(self.dir, "書類")
+
+    def names_in(self, path, fmt):
+        if fmt == "zip":
+            with zipfile.ZipFile(path) as z:
+                return sorted(n.rstrip("/") for n in z.namelist())
+        if fmt == "7z":
+            from kiwami import archive
+            return sorted(e.name.rstrip("/") for e in archive.list_entries(path, "application/x-7z-compressed")[0])
+        with tarfile.open(path) as t:
+            return sorted(t.getnames())
+
+    def test_different_folders_keep_structure(self):
+        jpg, docs = self.make_spread()
+        dest = os.path.join(self.dir, "出力")
+        os.mkdir(dest)
+        formats = ["zip", "tar.gz"] + (["7z"] if HAS_7Z else [])
+        for fmt in formats:
+            res = packer.create([jpg, docs], f"まとめ.{packer.FORMATS[fmt][1]}", fmt, dest=dest)
+            self.assertEqual(os.path.dirname(res.path), dest)
+            names = self.names_in(res.path, fmt)
+            if fmt == "7z":
+                names.append("書類")  # 7z は中身のあるフォルダーの項目を作らない（解凍すればできる）
+            self.assertEqual(sorted(names),
+                             ["写真/旅行/a.jpg", "書類", "書類/メモ.txt", "書類/空", "書類/見積.pdf"], fmt)
+
+    def test_kind_filter(self):
+        self.make_spread()
+        exts = packer.kind_exts("image")
+        formats = ["zip", "tar.xz"] + (["7z"] if HAS_7Z else [])
+        for fmt in formats:
+            res = packer.create([os.path.join(self.dir, "写真"), os.path.join(self.dir, "書類")],
+                                f"画像だけ.{packer.FORMATS[fmt][1]}", fmt, exts=exts)
+            self.assertEqual(self.names_in(res.path, fmt), ["写真/b.PNG", "写真/旅行/a.jpg"], fmt)
+            self.assertIn("2 個", res.note)
+
+    @unittest.skipUnless(HAS_7Z, "7z がありません")
+    def test_kind_filter_with_password(self):
+        self.make_spread()
+        res = packer.create([os.path.join(self.dir, "書類")], "文書.zip", "zip", password="pw-123",
+                            exts=packer.kind_exts("custom", "pdf"))
+        out = packer.extract(res.path, "application/zip", password="pw-123")
+        self.assertTrue(os.path.exists(os.path.join(out.path, "書類", "見積.pdf")))
+        self.assertFalse(os.path.exists(os.path.join(out.path, "書類", "メモ.txt")))
+
+    def test_nothing_matches(self):
+        self.make_spread()
+        with self.assertRaises(packer.PackError):
+            packer.create([os.path.join(self.dir, "書類")], "x.zip", "zip", exts=packer.kind_exts("audio"))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_folder_and_its_file_both_selected(self):
+        jpg, _ = self.make_spread()
+        folder = os.path.join(self.dir, "写真")
+        res = packer.create([folder, jpg], "x.zip", "zip")
+        with zipfile.ZipFile(res.path) as z:
+            names = z.namelist()
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_output_inside_selected_folder(self):
+        _, docs = self.make_spread()
+        res = packer.create([docs], "書類.zip", "zip", dest=docs)  # 圧縮するフォルダーの中に作る
+        with zipfile.ZipFile(res.path) as z:
+            self.assertFalse(any(".part" in n or n.endswith("書類.zip") for n in z.namelist()))
+
+    def test_summarize_and_parse(self):
+        self.make_spread()
+        count, total = packer.summarize([os.path.join(self.dir, "写真")], packer.kind_exts("image"))
+        self.assertEqual((count, total), (2, 6))
+        self.assertEqual(packer.parse_exts("jpg, .PNG  heic、mp4"), {"jpg", "png", "heic", "mp4"})
+        self.assertIsNone(packer.kind_exts("all"))
+
+    def test_default_name_for_spread(self):
+        jpg, docs = self.make_spread()
+        self.assertEqual(packer.default_archive_name([jpg, docs], "zip"),
+                         os.path.basename(self.dir) + ".zip")
 
 
 class DamagedArchiveTest(Base):

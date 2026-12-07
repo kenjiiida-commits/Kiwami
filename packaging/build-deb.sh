@@ -113,9 +113,12 @@ Description: small window that identifies file types and fixes extensions
  It can also rename files one by one or in bulk (numbering, find and
  replace, prefix and suffix, photo capture date or random names), change
  permissions and timestamps, and move files to the trash (all with undo).
- The list can be filtered and sorted. It can also show text with
+ The list can be filtered and sorted. It can show hash values (with a
+ check against a pasted value), compare two files, and find files with
+ identical content. It can also show text with
  Japanese encoding detection, images, hex dumps and archive listings,
- and create or extract zip, 7z, tar.gz and tar.xz archives,
+ and create or extract zip, 7z, tar.gz and tar.xz archives (from several
+ folders at once, optionally only certain file types),
  including password-protected ones. Damaged archives are extracted as far
  as possible.
 CONTROL

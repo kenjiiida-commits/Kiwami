@@ -522,30 +522,85 @@ def _last_lines(text, n=4):
 
 # ------------------------------------------------------------------ 圧縮
 
+# 「入れる種類」で選べる大まかな種類（拡張子で見分ける）
+KINDS = {
+    "all": ("すべて", None),
+    "image": ("画像", {"jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif",
+                       "avif", "svg", "ico", "psd", "xcf", "raw", "dng", "nef", "cr2", "cr3", "arw", "orf", "rw2"}),
+    "video": ("動画", {"mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts",
+                       "3gp", "3g2", "ogv", "vob"}),
+    "audio": ("音声", {"mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "wma", "aif", "aiff", "mid", "midi",
+                       "ape", "alac"}),
+    "document": ("文書", {"pdf", "doc", "docx", "docm", "xls", "xlsx", "xlsm", "ppt", "pptx", "pptm", "odt", "ods",
+                          "odp", "odg", "rtf", "epub", "jtd", "csv", "txt", "md", "pages", "numbers", "key"}),
+    "text": ("テキスト", {"txt", "md", "markdown", "csv", "tsv", "log", "ini", "cfg", "conf", "json", "xml", "yaml",
+                          "yml", "toml", "html", "htm", "css", "js", "py", "sh", "c", "h", "cpp", "java", "srt", "rst"}),
+    "archive": ("圧縮ファイル", {"zip", "7z", "rar", "lzh", "gz", "tgz", "bz2", "xz", "zst", "tar", "cab", "iso"}),
+    "custom": ("拡張子を指定", None),
+}
+
+
+def parse_exts(text):
+    """「jpg, .PNG  heic」→ {"jpg", "png", "heic"}"""
+    parts = text.replace("、", ",").replace("，", ",").replace(";", ",").replace(" ", ",").split(",")
+    return {p.strip().lower().lstrip(".") for p in parts if p.strip().lstrip(".")}
+
+
+def kind_exts(kind, custom_text=""):
+    """入れる拡張子の集まり。None なら全部入れる。"""
+    if kind == "custom":
+        return parse_exts(custom_text) or set()
+    return KINDS.get(kind, KINDS["all"])[1]
+
+
+def _ext_matches(name, exts):
+    if exts is None:
+        return True
+    lower = name.lower()
+    _, ext = split_name(name)
+    ext = ext.lower()
+    if ext in exts or ext.rsplit(".", 1)[-1] in exts:
+        return True
+    return any(lower.endswith("." + e) for e in exts if "." in e)
+
+
+def common_base(paths):
+    """選んだものの共通の親フォルダー（ここからの構成を圧縮ファイルの中に残す）。"""
+    parents = [os.path.dirname(os.path.abspath(p.rstrip("/"))) for p in paths]
+    try:
+        return os.path.commonpath(parents)
+    except ValueError:
+        return "/"
+
+
 def default_archive_name(paths, fmt):
     ext = FORMATS[fmt][1]
     if len(paths) == 1:
         p = paths[0].rstrip("/")
         base = os.path.basename(p) if os.path.isdir(p) else split_name(os.path.basename(p))[0]
     else:
-        base = os.path.basename(os.path.dirname(paths[0].rstrip("/"))) or "まとめ"
+        base = os.path.basename(common_base(paths)) or "まとめ"
     return f"{base}.{ext}"
 
 
-def _walk(paths, skipped):
+def _walk(paths, skipped, base):
     """(実際のパス, 圧縮ファイルの中での名前, フォルダーか) を順に返す。シンボリックリンクは入れない。"""
+    seen = set()
     for top in paths:
-        top = top.rstrip("/")
-        base = os.path.basename(top)
+        top = os.path.abspath(top.rstrip("/"))
+        arc_top = os.path.relpath(top, base)
+        if top in seen:
+            continue
+        seen.add(top)
         if os.path.islink(top):
-            skipped.append(base)
+            skipped.append(arc_top)
             continue
         if not os.path.isdir(top):
-            yield top, base, False
+            yield top, arc_top, False
             continue
-        yield top, base, True
+        yield top, arc_top, True
         for root, dirs, files in os.walk(top):
-            rel_root = os.path.relpath(root, os.path.dirname(top))
+            rel_root = os.path.relpath(root, base)
             for d in list(dirs):
                 full = os.path.join(root, d)
                 if os.path.islink(full):
@@ -561,6 +616,43 @@ def _walk(paths, skipped):
                 yield full, os.path.join(rel_root, f), False
 
 
+def plan_entries(paths, exts=None, cancel=None):
+    """圧縮に入れるものの一覧を作る。(entries, skipped, base) を返す。
+
+    exts を指定したら、その拡張子のファイルだけを入れる（フォルダーの項目は入れない。
+    中のファイルの場所から、元のフォルダー構成はそのまま残る）。
+    """
+    if not paths:
+        raise PackError("圧縮するものがありません")
+    base = common_base(paths)
+    skipped = []
+    entries = []
+    seen = set()
+    for full, arc, is_dir in _walk(paths, skipped, base):
+        if len(entries) % 1000 == 0:
+            _check(cancel)
+        if arc in seen:
+            continue  # フォルダーとその中のファイルを両方選んだときなど
+        seen.add(arc)
+        if exts is not None and (is_dir or not _ext_matches(os.path.basename(full), exts)):
+            continue
+        entries.append((full, arc, is_dir))
+    return entries, skipped, base
+
+
+def summarize(paths, exts=None, cancel=None):
+    """(入るファイルの数, 合計の大きさ) を返す（圧縮の画面での目安）。"""
+    entries, _, _ = plan_entries(paths, exts, cancel)
+    files = [e for e in entries if not e[2]]
+    total = 0
+    for full, _, _ in files:
+        try:
+            total += os.path.getsize(full)
+        except OSError:
+            pass
+    return len(files), total
+
+
 def _total_size(entries):
     total = 0
     for full, _, is_dir in entries:
@@ -572,15 +664,16 @@ def _total_size(entries):
     return total or 1
 
 
-def create(paths, name, fmt, password=None, hide_names=False, zip_crypto=False, progress=None, cancel=None):
-    """paths（同じフォルダーにあるもの）をまとめて圧縮し、Result を返す。"""
+def create(paths, name, fmt, password=None, hide_names=False, zip_crypto=False, progress=None, cancel=None,
+           dest=None, exts=None):
+    """paths をまとめて圧縮し、Result を返す。
+
+    違うフォルダーのものでもよい。圧縮ファイルの中には、共通の親フォルダーからの構成を残す。
+    dest は作る場所（省略すると最初のもののフォルダー）。exts を指定したら、その拡張子のファイルだけを入れる。
+    """
     progress = progress or (lambda *a: None)
     if not paths:
         raise PackError("圧縮するものがありません")
-    folders = {os.path.dirname(p.rstrip("/")) for p in paths}
-    if len(folders) != 1:
-        raise PackError("同じフォルダーにあるものだけ、まとめて圧縮できます")
-    folder = folders.pop()
     if fmt not in FORMATS:
         raise PackError("この形式には対応していません")
     if password and not FORMATS[fmt][2]:
@@ -591,16 +684,24 @@ def create(paths, name, fmt, password=None, hide_names=False, zip_crypto=False, 
             raise PackError(reason)
     if "/" in name or not name.strip():
         raise PackError("ファイル名が正しくありません")
+    folder = dest or os.path.dirname(os.path.abspath(paths[0].rstrip("/")))
+    if not os.path.isdir(folder):
+        raise PackError(f"保存先のフォルダーが見つかりません：{folder}")
+
+    progress(None, "入れるものを数えています")
+    entries, skipped, base = plan_entries(paths, exts, cancel)
+    if not any(not is_dir for _, _, is_dir in entries) and (exts is not None or not entries):
+        raise PackError("入れるファイルがありません（選んだ種類のファイルが見つかりませんでした）"
+                        if exts is not None else "圧縮できるものがありません")
 
     temp = os.path.join(folder, f".{name}.kiwami-{secrets.token_hex(4)}.part")
-    skipped = []
     try:
         if fmt == "zip" and not password:
-            _create_zip(paths, temp, skipped, progress, cancel)
+            _create_zip(entries, temp, progress, cancel)
         elif fmt in ("zip", "7z"):
-            _create_7z(paths, folder, temp, fmt, password, hide_names, zip_crypto, skipped, progress, cancel)
+            _create_7z(entries, base, temp, fmt, password, hide_names, zip_crypto, progress, cancel)
         else:
-            _create_tar(paths, temp, fmt, skipped, progress, cancel)
+            _create_tar(entries, temp, fmt, progress, cancel)
         _check(cancel)
         # できあがってから、上書きしない名前の変更で本当の名前にする
         while True:
@@ -616,7 +717,8 @@ def create(paths, name, fmt, password=None, hide_names=False, zip_crypto=False, 
         except OSError:
             pass
         raise
-    return Result(final, skipped)
+    files = sum(1 for _, _, d in entries if not d)
+    return Result(final, skipped, note=f"{files:,} 個のファイルを入れました" if exts is not None else "")
 
 
 def zip_password_problem(password):
@@ -626,8 +728,7 @@ def zip_password_problem(password):
     return ""
 
 
-def _create_zip(paths, temp, skipped, progress, cancel):
-    entries = list(_walk(paths, skipped))
+def _create_zip(entries, temp, progress, cancel):
     total = _total_size(entries)
     done = 0
     with zipfile.ZipFile(temp, "x", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
@@ -652,35 +753,44 @@ def _create_zip(paths, temp, skipped, progress, cancel):
                 raise PackError(f"「{arc}」を読めません（権限がありません）")
 
 
-def _create_7z(paths, folder, temp, fmt, password, hide_names, zip_crypto, skipped, progress, cancel):
+def _create_7z(entries, base, temp, fmt, password, hide_names, zip_crypto, progress, cancel):
     cmd = sevenzip_command()
     if cmd is None:
         raise PackError("この圧縮には 7z コマンドが必要です。\n端末で `sudo apt install 7zip` を実行してください。")
-    names = []
-    for p in paths:
-        p = p.rstrip("/")
-        if os.path.islink(p):
-            skipped.append(os.path.basename(p))
-            continue
-        names.append(os.path.basename(p))
-    if not names:
-        raise PackError("圧縮できるものがありません")
-    args = [cmd, "a", f"-t{fmt}", "-bsp1", "-bso0", "-bse1", "-sccUTF-8", "-y"]
-    if password:
-        args.append(f"-p{password}")
-        if fmt == "zip":
-            args.append("-mem=ZipCrypto" if zip_crypto else "-mem=AES256")
-        elif hide_names:
-            args.append("-mhe=on")
-    args += ["--", temp] + [os.path.join(".", n) for n in names]
-    code, out = _run_with_progress(args, progress, cancel, os.path.basename(temp), cwd=folder)
+    # 入れるものを一覧のファイルにして渡す（フォルダーは、空のものだけを書く。
+    # 中身のあるフォルダーを書くと 7z がその中を全部入れてしまい、種類の絞り込みが効かないため）
+    has_child = set()
+    for _, arc, _ in entries:
+        parent = os.path.dirname(arc)
+        while parent:
+            has_child.add(parent)
+            parent = os.path.dirname(parent)
+    lines = [arc for _, arc, is_dir in entries if not is_dir or arc not in has_child]
+    list_path = temp + ".list"
+    with open(list_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    try:
+        args = [cmd, "a", f"-t{fmt}", "-bsp1", "-bso0", "-bse1", "-sccUTF-8", "-scsUTF-8", "-y"]
+        if password:
+            args.append(f"-p{password}")
+            if fmt == "zip":
+                args.append("-mem=ZipCrypto" if zip_crypto else "-mem=AES256")
+            elif hide_names:
+                args.append("-mhe=on")
+        # 「--」を付けると @一覧 がふつうの名前として扱われるので付けない（temp は / で始まるので安全）
+        args += [temp, f"@{list_path}"]
+        code, out = _run_with_progress(args, progress, cancel, os.path.basename(temp), cwd=base)
+    finally:
+        try:
+            os.remove(list_path)
+        except OSError:
+            pass
     if code != 0 or not os.path.exists(temp):
         raise PackError("圧縮できませんでした:\n" + _last_lines(out))
 
 
-def _create_tar(paths, temp, fmt, skipped, progress, cancel):
+def _create_tar(entries, temp, fmt, progress, cancel):
     mode = {"tar.gz": "x:gz", "tar.xz": "x:xz"}[fmt]
-    entries = list(_walk(paths, skipped))
     total = _total_size(entries)
     done = 0
     with tarfile.open(temp, mode) as t:
