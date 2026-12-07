@@ -115,7 +115,9 @@ Description: small window that identifies file types and fixes extensions
  permissions and timestamps, and move files to the trash (all with undo).
  The list can be filtered and sorted. It can show hash values (with a
  check against a pasted value), compare two files, and find files with
- identical content. It can also show text with
+ identical content. It converts text encodings (Shift_JIS to UTF-8 and
+ line endings, with undo) and splits large files into pieces and joins
+ them again with a checksum. It can also show text with
  Japanese encoding detection, images, hex dumps and archive listings,
  and create or extract zip, 7z, tar.gz and tar.xz archives (from several
  folders at once, optionally only certain file types),

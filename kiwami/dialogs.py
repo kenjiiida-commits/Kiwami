@@ -1231,3 +1231,221 @@ class DuplicatesDialog(QDialog):
     def _add_to_list(self):
         self.action = ("add", [p for g in self.groups for p in g.paths])
         self.accept()
+
+
+# ------------------------------------------------------------------ 文字コードの変換
+
+class ConvertDialog(QDialog):
+    """変換後の文字コード・改行を選ぶと、ファイルごとの「今 → 変換後」がその場で変わる。"""
+
+    def __init__(self, paths, parent=None):
+        from PySide6.QtWidgets import QRadioButton, QTreeWidget
+
+        from . import convert, textenc
+
+        super().__init__(parent)
+        self.convert = convert
+        self.textenc = textenc
+        self.paths = paths
+        self.items = []
+        self.setWindowTitle("文字コードの変換")
+        self.resize(820, 520)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"{len(paths)} 個のテキストの文字コード・改行を変えます。"))
+
+        grid = QGridLayout()
+        grid.addWidget(QLabel("変換後の文字コード："), 0, 0)
+        self.target = QComboBox()
+        for key, label in convert.TARGETS:
+            self.target.addItem(label, key)
+        grid.addWidget(self.target, 0, 1)
+        grid.addWidget(QLabel("改行："), 1, 0)
+        self.newline = QComboBox()
+        for key, label in convert.NEWLINES:
+            self.newline.addItem(label, key)
+        self.newline.setCurrentIndex(self.newline.findData("lf"))
+        grid.addWidget(self.newline, 1, 1)
+        grid.addWidget(QLabel("元の文字コード："), 2, 0)
+        self.source = QComboBox()
+        self.source.addItem("自動で判別（おすすめ）", None)
+        for enc, name in textenc.ENCODINGS:
+            self.source.addItem(name, enc)
+        grid.addWidget(self.source, 2, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        self.overwrite = QRadioButton("上書きする（「元に戻す」で戻せます）")
+        self.overwrite.setChecked(True)
+        self.save_new = QRadioButton("別のファイルとして保存する（例：メモ_utf8.txt）")
+        layout.addWidget(self.overwrite)
+        layout.addWidget(self.save_new)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["名前", "今", "変換後", "補足"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 220)
+        self.tree.setColumnWidth(1, 200)
+        self.tree.setColumnWidth(2, 160)
+        layout.addWidget(self.tree, 1)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = buttons.button(QDialogButtonBox.Ok)
+        self.ok.setText("変換")
+        buttons.button(QDialogButtonBox.Cancel).setText("やめる")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        for w in (self.target, self.newline, self.source):
+            w.currentIndexChanged.connect(self._update)
+        self.overwrite.toggled.connect(self._update)
+        self._update()
+
+    def _update(self):
+        from PySide6.QtWidgets import QTreeWidgetItem
+
+        target = self.target.currentData()
+        newline = self.newline.currentData()
+        self.items = self.convert.plan(self.paths, target, newline, self.source.currentData(),
+                                       save_as_new=self.save_new.isChecked())
+        nl_label = dict(self.convert.NEWLINES)[newline]
+        self.tree.clear()
+        changes = problems = 0
+        for it in self.items:
+            now = (f"{self.textenc.display_name(it.source)}・{it.source_newline}" if it.source else "")
+            after = self.textenc.display_name(target) + ("" if newline == "keep" else f"・{nl_label.split('（')[0]}")
+            note = it.problem or it.note or (f"→ {it.new_name}" if it.new_name else "")
+            row = QTreeWidgetItem([os.path.basename(it.path), now, after if it.ok else "（変換しません）", note])
+            row.setToolTip(0, it.path)
+            row.setToolTip(3, note)
+            if it.problem:
+                problems += 1
+                for col in range(4):
+                    row.setForeground(col, QColor("#c62828"))
+            elif it.note == "変わりません" and not it.new_name:
+                for col in range(4):
+                    row.setForeground(col, self.palette().placeholderText())
+            else:
+                changes += 1
+            self.tree.addTopLevelItem(row)
+        text = f"変換するもの：{changes} 個"
+        if problems:
+            text += f"　／　赤字の {problems} 個は、理由のとおり変換しません"
+        self.summary.setText(text)
+        self.ok.setEnabled(changes > 0)
+
+
+# ------------------------------------------------------------------ 分割
+
+class SplitDialog(QDialog):
+    def __init__(self, path, parent=None):
+        from PySide6.QtWidgets import QSpinBox
+
+        from . import splitjoin
+        from .detect import format_size
+
+        super().__init__(parent)
+        self.splitjoin = splitjoin
+        self.format_size = format_size
+        self.path = path
+        self.size = os.path.getsize(path)
+        self.setWindowTitle("分割")
+        layout = QVBoxLayout(self)
+        title = QLabel(f"{os.path.basename(path)}（{format_size(self.size)}）を分けます")
+        title.setTextFormat(Qt.PlainText)
+        title.setWordWrap(True)
+        title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+
+        grid = QGridLayout()
+        grid.addWidget(QLabel("1つの大きさ："), 0, 0)
+        self.preset = QComboBox()
+        for key, label, _ in splitjoin.PRESETS:
+            self.preset.addItem(label, key)
+        self.preset.setCurrentIndex(self.preset.findData("25mb"))
+        grid.addWidget(self.preset, 0, 1)
+        self.custom_mb = QSpinBox()
+        self.custom_mb.setRange(1, 1024 * 1024)
+        self.custom_mb.setValue(50)
+        self.custom_mb.setSuffix(" MB")
+        grid.addWidget(self.custom_mb, 1, 1)
+        self.count = QSpinBox()
+        self.count.setRange(2, 999)
+        self.count.setValue(2)
+        self.count.setSuffix(" 個")
+        grid.addWidget(self.count, 2, 1)
+        grid.addWidget(QLabel("保存先："), 3, 0)
+        dest_row = QHBoxLayout()
+        self.dest = QLineEdit(os.path.dirname(os.path.abspath(path)))
+        dest_row.addWidget(self.dest, 1)
+        choose = QPushButton("選ぶ…")
+        choose.clicked.connect(self._choose)
+        dest_row.addWidget(choose)
+        grid.addLayout(dest_row, 3, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        self.checksum = QCheckBox("チェック用の値（.sha256）も作る（結合したときに元どおりか確かめられます）")
+        self.checksum.setChecked(True)
+        layout.addWidget(self.checksum)
+        self.preview = QLabel()
+        self.preview.setTextFormat(Qt.PlainText)
+        self.preview.setWordWrap(True)
+        layout.addWidget(self.preview)
+        note = QLabel("できるもの：名前.001、名前.002 …（7-Zip などでも結合できる形です）")
+        note.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(note)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = buttons.button(QDialogButtonBox.Ok)
+        self.ok.setText("分割")
+        buttons.button(QDialogButtonBox.Cancel).setText("やめる")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.preset.currentIndexChanged.connect(self._update)
+        self.custom_mb.valueChanged.connect(self._update)
+        self.count.valueChanged.connect(self._update)
+        self.dest.textChanged.connect(self._update)
+        self._update()
+
+    def _choose(self):
+        from PySide6.QtWidgets import QFileDialog
+
+        folder = QFileDialog.getExistingDirectory(self, "保存先のフォルダーを選ぶ", self.dest.text())
+        if folder:
+            self.dest.setText(folder)
+
+    def piece_size(self):
+        key = self.preset.currentData()
+        if key == "custom":
+            return self.custom_mb.value() * self.splitjoin.MB
+        if key == "count":
+            return max(1, -(-self.size // self.count.value()))
+        return dict((k, v) for k, _, v in self.splitjoin.PRESETS)[key]
+
+    def _update(self):
+        key = self.preset.currentData()
+        self.custom_mb.setVisible(key == "custom")
+        self.count.setVisible(key == "count")
+        size = self.piece_size()
+        n = max(1, -(-self.size // size))
+        last = self.size - size * (n - 1)
+        if not os.path.isdir(self.dest.text()):
+            self.preview.setStyleSheet("color: #c62828;")
+            self.preview.setText("保存先のフォルダーが見つかりません")
+            self.ok.setEnabled(False)
+        elif n < 2:
+            self.preview.setStyleSheet("color: #c62828;")
+            self.preview.setText("この大きさなら1つに収まるので、分ける必要はありません")
+            self.ok.setEnabled(False)
+        elif n > 9999:
+            self.preview.setStyleSheet("color: #c62828;")
+            self.preview.setText("分ける数が多すぎます（9999 個まで）")
+            self.ok.setEnabled(False)
+        else:
+            self.preview.setStyleSheet("")
+            self.preview.setText(f"{n:,} 個に分かれます（1つ {self.format_size(size)}、"
+                                 f"最後だけ {self.format_size(last)}）")
+            self.ok.setEnabled(True)

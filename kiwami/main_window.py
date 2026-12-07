@@ -40,12 +40,13 @@ from .detect import (
     inspect,
     name_with_extension,
 )
-from . import archive, hashing, nautilus, packer, renamer, textenc
+from . import archive, convert, hashing, nautilus, packer, renamer, splitjoin, textenc
 from .trash import TrashOp, move_to_trash
 from .dialogs import (
     BulkFixDialog,
     BulkRenameDialog,
     CompareDialog,
+    ConvertDialog,
     DuplicatesDialog,
     HashDialog,
     CompressDialog,
@@ -53,6 +54,7 @@ from .dialogs import (
     ModeDialog,
     PasswordDialog,
     RenameDialog,
+    SplitDialog,
     TimesDialog,
     about_text,
 )
@@ -989,6 +991,9 @@ class MainWindow(QMainWindow):
                     self._path_changed(sub.new_path, sub.old_path, select=False)
                 elif isinstance(sub, TrashOp):
                     restored.append(sub_path)
+                elif isinstance(sub, convert.CreatedOp):
+                    if sub_path in self.items:
+                        self._remove_item(self.items[sub_path])
                 else:
                     self._refresh_paths([sub_path])
             if restored:
@@ -1069,6 +1074,14 @@ class MainWindow(QMainWindow):
         if len(files) != 2:
             compare_action.setText("2つを比べる（ファイルを2つ選んだとき）")
         menu.addAction("同じ中身のファイルを探す", lambda: self.find_duplicates(from_folder=False))
+        menu.addSeparator()
+        texts = [p for p in files if self._is_text_path(p)]
+        conv_action = menu.addAction("文字コードを変換…（Shift_JIS → UTF-8 など）", self.convert_texts)
+        conv_action.setEnabled(bool(texts))
+        split_action = menu.addAction("分割する…", self.split_current)
+        split_action.setEnabled(len(files) == 1)
+        join_action = menu.addAction("結合する（名前.001 …）", self.join_current)
+        join_action.setEnabled(len(files) >= 1 and splitjoin.is_piece(files[0]))
         menu.addSeparator()
         menu.addAction("名前の変更…", self.rename_current)
         menu.addAction("まとめてリネーム…（連番・置き換え・日時・ランダム）", self.bulk_rename_selected)
@@ -1247,6 +1260,101 @@ class MainWindow(QMainWindow):
             self._update_count()
         self._show_message(f"{len(ops)} 個をゴミ箱へ移しました（「元に戻す」で戻せます）")
         self._report_failures(f"{len(ops)} 個をゴミ箱へ移しました。", failed)
+
+    # ---- 文字コードの変換・分割・結合 ----
+    def _is_text_path(self, path):
+        info = self.infos.get(path)
+        if info is None:
+            return False
+        return info.kind == "file" and (info.mime.startswith("text/") or info.status == OK_TEXT
+                                        or info.mime == "application/json")
+
+    def convert_texts(self):
+        paths = [p for p in self._chosen_files() if self._is_text_path(p)]
+        if not paths:
+            self._show_message("変換できるテキストを選んでください")
+            return
+        dialog = ConvertDialog(paths, self)
+        if dialog.exec() != ConvertDialog.Accepted:
+            return
+        ops, written, failed = convert.apply(dialog.items)
+        self.history.push(GroupOp("文字コードの変換", ops))
+        new_files = [w for p, w in written.items() if w != p]
+        self._refresh_paths([p for p, w in written.items() if w == p])
+        if new_files:
+            self.add_paths(new_files, remember=False)
+        self._update_undo_button()
+        self._show_message(f"{len(written)} 個を変換しました（「元に戻す」で戻せます）")
+        self._report_failures(f"{len(written)} 個を変換しました。", failed)
+
+    def split_current(self):
+        files = self._chosen_files()
+        if len(files) != 1:
+            self._show_message("分けるファイルを1つ選んでください")
+            return
+        path = files[0]
+        dialog = SplitDialog(path, self)
+        if dialog.exec() != SplitDialog.Accepted:
+            return
+        size, dest, checksum = dialog.piece_size(), dialog.dest.text(), dialog.checksum.isChecked()
+        made, error = run_job(self, f"分割しています：{os.path.basename(path)}",
+                              lambda progress, cancel: splitjoin.split_file(path, size, dest, progress, cancel,
+                                                                            write_checksum=checksum))
+        if isinstance(error, splitjoin.Cancelled):
+            self._show_message("分割を中止しました（作りかけのものは消しました）")
+            return
+        if isinstance(error, splitjoin.SplitError):
+            QMessageBox.warning(self, APP_NAME, f"分割できませんでした。\n{error}")
+            return
+        if error is not None:
+            self._report_error("分割できませんでした。", error)
+            return
+        pieces = [m for m in made if splitjoin.is_piece(m)]
+        self.add_paths(pieces, remember=False)
+        self._show_message(f"{len(pieces)} 個に分けました（元のファイルはそのまま残っています）")
+
+    def join_current(self):
+        files = self._chosen_files()
+        if not files or not splitjoin.is_piece(files[0]):
+            self._show_message("「名前.001」のような分割ファイルを選んでください")
+            return
+        try:
+            series = splitjoin.find_series(files[0])
+        except (OSError, splitjoin.SplitError) as e:
+            QMessageBox.warning(self, APP_NAME, f"結合できませんでした。\n{e}")
+            return
+        if series.missing:
+            shown = "、".join(f"{n:03d}" for n in series.missing[:10])
+            QMessageBox.warning(self, APP_NAME, f"足りない番号があるため、結合できません：{shown}")
+            return
+        answer = QMessageBox.question(
+            self, APP_NAME,
+            f"{len(series.pieces)} 個をつないで「{series.name}」を作ります（{format_size(series.total_size)}）。\n"
+            + ("チェック用の値があるので、元どおりになったか確かめます。" if series.checksum
+               else "チェック用の値（.sha256）がないので、元どおりかは確かめられません。"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer != QMessageBox.Yes:
+            return
+        result, error = run_job(self, f"結合しています：{series.name}",
+                                lambda progress, cancel: splitjoin.join_series(series, None, progress, cancel))
+        if isinstance(error, splitjoin.Cancelled):
+            self._show_message("結合を中止しました（作りかけのものは消しました）")
+            return
+        if error is not None:
+            if isinstance(error, splitjoin.SplitError):
+                QMessageBox.warning(self, APP_NAME, f"結合できませんでした。\n{error}")
+            else:
+                self._report_error("結合できませんでした。", error)
+            return
+        out, verified = result
+        self.add_paths([out], remember=False)
+        if verified is False:
+            QMessageBox.warning(self, APP_NAME,
+                                f"「{os.path.basename(out)}」を作りましたが、チェック用の値と合いません。\n"
+                                "分割ファイルのどれかが壊れているか、別のファイルが混ざっているかもしれません。")
+        else:
+            extra = "（元どおりであることを確かめました）" if verified else ""
+            self._show_message(f"「{os.path.basename(out)}」を作りました{extra}")
 
     # ---- ハッシュ値・比較・同じ中身 ----
     def _chosen_files(self):
@@ -1517,4 +1625,5 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.settings.setValue("geometry", self.saveGeometry())
+        convert.remove_session_backups()  # 元に戻す用の控えは、閉じたら要らない
         super().closeEvent(event)
