@@ -1,9 +1,12 @@
 """小窓（メインウィンドウ）。ファイルをドロップすると判別結果を表示する。"""
 
 import os
+import shutil
+import subprocess
+from datetime import datetime
 
 from PySide6.QtCore import QItemSelectionModel, QSettings, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QIcon, QKeySequence
+from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QGuiApplication, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
     QMenu,
@@ -12,10 +15,12 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -35,7 +40,8 @@ from .detect import (
     inspect,
     name_with_extension,
 )
-from . import nautilus, packer, renamer
+from . import archive, nautilus, packer, renamer
+from .trash import TrashOp, move_to_trash
 from .dialogs import (
     BulkFixDialog,
     BulkRenameDialog,
@@ -68,6 +74,27 @@ from .typesdb import TypeDB
 from .viewer import ViewerWindow
 
 PATH_ROLE = Qt.UserRole
+SEQ_ROLE = Qt.UserRole + 1  # 一覧に入れた順番
+FILTERS = [
+    ("all", "すべて表示"),
+    ("fix", "直すもの（違う・なし）"),
+    ("mismatch", "拡張子が違うもの"),
+    ("noext", "拡張子がないもの"),
+    ("text", "テキスト"),
+    ("image", "画像"),
+    ("media", "音声・動画"),
+    ("archive", "圧縮ファイル"),
+    ("dir", "フォルダー"),
+    ("unknown", "判定できないもの"),
+]
+SORTS = [
+    ("added", "入れた順"),
+    ("name", "名前順"),
+    ("type", "種類順"),
+    ("size", "大きさ順"),
+    ("mtime", "更新日時順"),
+    ("status", "直すものを先に"),
+]
 TXT = "__txt__"  # 「.txt にする」の印
 ICON_PATH = os.path.join(os.path.dirname(__file__), "data", "kiwami.svg")
 MANY = 100  # これより多いときは、進み具合の窓を出して裏で調べる
@@ -98,6 +125,47 @@ def _short_type(info):
         return "エラー"
     text = _type_text(info)
     return text if len(text) <= 40 else text[:39] + "…"
+
+
+def _matches_filter(info, key):
+    if key == "all":
+        return True
+    if key == "fix":
+        return _needs_fix(info) or bool(info.txt_name)
+    if key == "mismatch":
+        return info.status in (MISMATCH, MAYBE)
+    if key == "noext":
+        return info.kind == "file" and not info.current_ext
+    if key == "text":
+        return info.kind == "file" and (info.mime.startswith("text/") or info.status == OK_TEXT)
+    if key == "image":
+        return info.mime.startswith("image/")
+    if key == "media":
+        return info.mime.startswith(("audio/", "video/"))
+    if key == "archive":
+        return archive.is_archive(info.mime)
+    if key == "dir":
+        return info.kind == "dir"
+    if key == "unknown":
+        return info.status == UNKNOWN or bool(info.error)
+    return True
+
+
+def _sort_key(info, key, seq):
+    if key == "name":
+        return (renamer._natural_key(info.name), seq)
+    if key == "type":
+        return (_short_type(info).casefold(), renamer._natural_key(info.name))
+    if key == "size":
+        return (info.size if info.kind == "file" else -1, seq)
+    if key == "mtime":
+        return (info.mtime or datetime.min, seq)
+    if key == "status":
+        rank = {MISMATCH: 0, NOEXT: 1, MAYBE: 2}.get(info.status, 4)
+        if rank == 4 and info.txt_name:
+            rank = 3
+        return (rank, seq)
+    return (seq,)
 
 
 def _needs_fix(info):
@@ -167,7 +235,43 @@ class MainWindow(QMainWindow):
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._context_menu)
         self.list.itemDoubleClicked.connect(lambda *_: self.view_current())
-        self.stack.addWidget(self.list)
+        self._seq = 0
+
+        # 絞り込み・並べ替えの列（一覧の上）
+        self.list_page = QWidget()
+        page = QVBoxLayout(self.list_page)
+        page.setContentsMargins(0, 0, 0, 0)
+        page.setSpacing(4)
+        bar = QHBoxLayout()
+        self.filter_combo = QComboBox()
+        for key, label in FILTERS:
+            self.filter_combo.addItem(label, key)
+        self.filter_combo.setToolTip("一覧に出すものを絞り込みます")
+        self.filter_combo.currentIndexChanged.connect(self._apply_filter)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("名前で絞り込み")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._apply_filter)
+        self.sort_combo = QComboBox()
+        for key, label in SORTS:
+            self.sort_combo.addItem(label, key)
+        self.sort_combo.setToolTip("一覧の並べ方")
+        self.sort_combo.currentIndexChanged.connect(self._apply_sort)
+        self.sort_desc = QToolButton()
+        self.sort_desc.setCheckable(True)
+        self.sort_desc.setText("↑")
+        self.sort_desc.setToolTip("小さい順・古い順（押すと逆になります）")
+        self.sort_desc.toggled.connect(self._sort_direction_changed)
+        bar.addWidget(self.filter_combo)
+        bar.addWidget(self.search, 1)
+        bar.addWidget(self.sort_combo)
+        bar.addWidget(self.sort_desc)
+        page.addLayout(bar)
+        page.addWidget(self.list, 1)
+        self.count_label = QLabel()
+        self.count_label.setStyleSheet("color: palette(placeholder-text);")
+        page.addWidget(self.count_label)
+        self.stack.addWidget(self.list_page)
         layout.addWidget(self.stack, 1)
 
         # 変更操作の列
@@ -312,6 +416,13 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geometry)
         else:
             self.resize(470, 660)
+        # 一覧の中だけで効くキー（Ctrl+A は見えているものだけ、Ctrl+C は場所のコピー）
+        for keys, slot in ((QKeySequence.SelectAll, self.select_visible), (QKeySequence.Copy, self.copy_paths)):
+            action = QAction(self.list)
+            action.setShortcut(keys)
+            action.setShortcutContext(Qt.WidgetShortcut)
+            action.triggered.connect(slot)
+            self.list.addAction(action)
         self._apply_on_top(self.on_top.isChecked())
         self.list.itemSelectionChanged.connect(self._update_selection_buttons)
         self._show_info(None)
@@ -399,7 +510,8 @@ class MainWindow(QMainWindow):
         self.list.setUpdatesEnabled(True)
         if remember and self.settings.value("keep_history", True, type=bool):
             self.recent.add([i.path for i in infos])
-        self.stack.setCurrentWidget(self.list)
+        self.stack.setCurrentWidget(self.list_page)
+        self._apply_sort()
         self.list.setCurrentItem(last_item)
         self._show_info(self.infos[last_item.data(0, PATH_ROLE)])
         self._update_selection_buttons()
@@ -433,6 +545,8 @@ class MainWindow(QMainWindow):
             item = self._find_item(info.path)
         if item is None:
             item = QTreeWidgetItem(self.list)
+            self._seq += 1
+            item.setData(0, SEQ_ROLE, self._seq)
         if old_path:
             self.infos.pop(old_path, None)
             self.items.pop(old_path, None)
@@ -451,6 +565,7 @@ class MainWindow(QMainWindow):
         for col in (0, 1):
             item.setForeground(col, brush)
         self.infos[info.path] = info
+        item.setHidden(not self._visible(info))
         return item
 
     def _refresh_all(self):
@@ -465,6 +580,7 @@ class MainWindow(QMainWindow):
         self.list.clear()
         self.infos.clear()
         self.items.clear()
+        self._seq = 0
         self.stack.setCurrentIndex(0)
         self._show_info(None)
 
@@ -551,7 +667,7 @@ class MainWindow(QMainWindow):
 
     def _selected_in_order(self):
         """選んでいるファイル・フォルダーを、一覧に並んでいる順に返す。"""
-        items = sorted(self.list.selectedItems(), key=self.list.indexOfTopLevelItem)
+        items = sorted(self._sel(), key=self.list.indexOfTopLevelItem)
         infos = [self.infos.get(i.data(0, PATH_ROLE)) for i in items]
         return [i.path for i in infos if i is not None and i.kind in ("file", "dir", "symlink")
                 and os.path.lexists(i.path)]
@@ -575,7 +691,7 @@ class MainWindow(QMainWindow):
         self._report_failures(f"{len(result.moved)} 個の名前を変えました。", result.failed)
 
     def rename_current(self):
-        if len(self.list.selectedItems()) > 1:
+        if len(self._sel()) > 1:
             self.bulk_rename_selected()
             return
         info = self._fresh_current()
@@ -600,7 +716,7 @@ class MainWindow(QMainWindow):
 
     def _targets(self):
         """属性・日時を変える対象。複数選んでいれば選んだもの全部、そうでなければ今の行。"""
-        selected = [self.infos.get(i.data(0, PATH_ROLE)) for i in self.list.selectedItems()]
+        selected = [self.infos.get(i.data(0, PATH_ROLE)) for i in self._sel()]
         selected = [i for i in selected if i is not None and i.kind in ("file", "dir")]
         if len(selected) > 1:
             fresh = [inspect(i.path, self.db) for i in selected]
@@ -679,9 +795,10 @@ class MainWindow(QMainWindow):
 
     # ---- 拡張子をまとめて直す ----
     def _bulk_candidates(self):
-        selected = [self.infos.get(i.data(0, PATH_ROLE)) for i in self.list.selectedItems()]
-        pool = selected if len(selected) > 1 else list(self.infos.values())
-        return [i for i in pool if i is not None and (_needs_fix(i) or i.txt_name)]
+        selected = [self.infos.get(i.data(0, PATH_ROLE)) for i in self._sel()]
+        if len(selected) <= 1:  # 選んでいなければ、絞り込みで見えているもの全部
+            selected = [self.infos.get(i.data(0, PATH_ROLE)) for i in self._visible_items()]
+        return [i for i in selected if i is not None and (_needs_fix(i) or i.txt_name)]
 
     def bulk_fix(self):
         self._reload_dict()
@@ -731,7 +848,7 @@ class MainWindow(QMainWindow):
     # ---- 圧縮・解凍 ----
     def _selected_paths(self):
         paths = []
-        for item in self.list.selectedItems():
+        for item in self._sel():
             info = self.infos.get(item.data(0, PATH_ROLE))
             if info is not None and info.kind in ("file", "dir"):
                 paths.append(info.path)
@@ -864,11 +981,16 @@ class MainWindow(QMainWindow):
             self._update_undo_button()
             return
         if isinstance(op, GroupOp):
+            restored = []
             for sub, sub_path in path:
                 if isinstance(sub, RenameOp):
                     self._path_changed(sub.new_path, sub.old_path, select=False)
+                elif isinstance(sub, TrashOp):
+                    restored.append(sub_path)
                 else:
                     self._refresh_paths([sub_path])
+            if restored:
+                self.add_paths(list(reversed(restored)), remember=False)
             self._update_selection_buttons()
             if op.errors:
                 shown = "\n".join("・" + e for e in op.errors[:15])
@@ -930,6 +1052,12 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         view_action = menu.addAction("中身を見る", self.view_current)
         view_action.setEnabled(info is not None and info.kind == "file")
+        exists = info is not None and info.kind != "missing"
+        open_action = menu.addAction("いつものアプリで開く", self.open_with_default)
+        open_action.setEnabled(exists)
+        menu.addAction("入っているフォルダーを開く", self.show_in_folder)
+        menu.addAction("場所（パス）をコピー（Ctrl+C）", self.copy_paths)
+        menu.addAction("名前をコピー", self.copy_names)
         menu.addSeparator()
         menu.addAction("名前の変更…", self.rename_current)
         menu.addAction("まとめてリネーム…（連番・置き換え・日時・ランダム）", self.bulk_rename_selected)
@@ -938,11 +1066,13 @@ class MainWindow(QMainWindow):
         if info is not None and info.kind in ("symlink", "missing"):
             mode_action.setEnabled(False)
             times_action.setEnabled(False)
-        menu.addAction("すべて選択（Ctrl+A）", self.list.selectAll)
+        menu.addAction("すべて選択（Ctrl+A）", self.select_visible)
         if info is not None and info.kind == "dir":
             menu.addAction("フォルダーの中身を一覧に入れる", lambda: self.add_folder_contents(info.path))
         menu.addSeparator()
         menu.addAction("一覧から外す（Delete）", self.remove_selected)
+        trash_action = menu.addAction("ゴミ箱へ移す…", self.trash_selected)
+        trash_action.setEnabled(exists)
         menu.exec(self.list.viewport().mapToGlobal(pos))
 
     def _remove_item(self, item):
@@ -952,24 +1082,171 @@ class MainWindow(QMainWindow):
         self.list.takeTopLevelItem(self.list.indexOfTopLevelItem(item))
         if not self.infos:
             self.clear()
+        else:
+            self._update_count()
 
     def remove_selected(self):
-        for item in list(self.list.selectedItems()):
+        for item in list(self._sel()):
             self._remove_item(item)
         self._update_selection_buttons()
 
-    def toggle_select_all(self):
+    # ---- 見えているもの・絞り込み・並べ替え ----
+    def _visible_items(self):
+        return [self.list.topLevelItem(i) for i in range(self.list.topLevelItemCount())
+                if not self.list.topLevelItem(i).isHidden()]
+
+    def _sel(self):
+        """選んでいて、絞り込みで隠れていない行。"""
+        return [i for i in self.list.selectedItems() if not i.isHidden()]
+
+    def select_visible(self):
+        self.list.clearSelection()
+        for item in self._visible_items():
+            item.setSelected(True)
+
+    def _visible(self, info):
+        key = self.filter_combo.currentData() if hasattr(self, "filter_combo") else "all"
+        word = self.search.text().strip().casefold() if hasattr(self, "search") else ""
+        return _matches_filter(info, key) and (not word or word in info.name.casefold())
+
+    def _apply_filter(self):
+        for path, item in self.items.items():
+            info = self.infos.get(path)
+            item.setHidden(info is None or not self._visible(info))
+        current = self.list.currentItem()
+        if current is not None and current.isHidden():
+            self.list.setCurrentItem(None)
+            self._show_info(None)
+        self._update_count()
+        self._update_selection_buttons()
+
+    def _update_count(self):
         total = self.list.topLevelItemCount()
-        if total and len(self.list.selectedItems()) == total:
+        shown = len(self._visible_items())
+        filtered = self.filter_combo.currentData() != "all" or self.search.text().strip()
+        self.count_label.setText(f"{shown:,} / {total:,} 個を表示" if filtered else f"{total:,} 個")
+
+    def _sort_direction_changed(self, desc):
+        self.sort_desc.setText("↓" if desc else "↑")
+        self.sort_desc.setToolTip("大きい順・新しい順（押すと逆になります）" if desc
+                                  else "小さい順・古い順（押すと逆になります）")
+        self._apply_sort()
+
+    def _apply_sort(self):
+        key = self.sort_combo.currentData()
+        selected = {i.data(0, PATH_ROLE) for i in self.list.selectedItems()}
+        current = self.list.currentItem()
+        current_path = current.data(0, PATH_ROLE) if current is not None else None
+        items = [self.list.takeTopLevelItem(0) for _ in range(self.list.topLevelItemCount())]
+
+        def sort_key(item):
+            info = self.infos.get(item.data(0, PATH_ROLE))
+            seq = item.data(0, SEQ_ROLE) or 0
+            return _sort_key(info, key, seq) if info is not None else (seq,)
+
+        items.sort(key=sort_key, reverse=self.sort_desc.isChecked())
+        self.list.blockSignals(True)
+        self.list.addTopLevelItems(items)
+        for item in items:
+            if item.data(0, PATH_ROLE) in selected:
+                item.setSelected(True)
+            info = self.infos.get(item.data(0, PATH_ROLE))
+            item.setHidden(info is None or not self._visible(info))
+        if current_path in self.items:
+            self.list.setCurrentItem(self.items[current_path], 0, QItemSelectionModel.NoUpdate)
+        self.list.blockSignals(False)
+        self._update_count()
+        self._update_selection_buttons()
+
+    # ---- 開く・コピー・ゴミ箱 ----
+    def _chosen_paths(self):
+        paths = self._selected_in_order()
+        if not paths:
+            info = self._current_info()
+            paths = [info.path] if info is not None else []
+        return paths
+
+    def open_with_default(self):
+        paths = [p for p in self._chosen_paths() if os.path.lexists(p)]
+        if len(paths) > 10:
+            answer = QMessageBox.question(self, APP_NAME, f"{len(paths)} 個をまとめて開きます。よろしいですか？")
+            if answer != QMessageBox.Yes:
+                return
+        for p in paths:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+
+    def show_in_folder(self):
+        paths = self._chosen_paths()
+        if not paths:
+            return
+        # ファイル画面でそのファイルを選んだ状態にする。できなければフォルダーを開く
+        uris = "[" + ", ".join(repr(QUrl.fromLocalFile(p).toString()) for p in paths[:20]) + "]"
+        if shutil.which("gdbus"):
+            try:
+                done = subprocess.run(
+                    ["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1",
+                     "--object-path", "/org/freedesktop/FileManager1",
+                     "--method", "org.freedesktop.FileManager1.ShowItems", uris, ""],
+                    capture_output=True, timeout=5)
+                if done.returncode == 0:
+                    return
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(paths[0])))
+
+    def copy_paths(self):
+        paths = self._chosen_paths()
+        if paths:
+            QGuiApplication.clipboard().setText("\n".join(paths))
+            self._show_message(f"{len(paths)} 個の場所をコピーしました" if len(paths) > 1 else f"コピーしました：{paths[0]}")
+
+    def copy_names(self):
+        paths = self._chosen_paths()
+        if paths:
+            QGuiApplication.clipboard().setText("\n".join(os.path.basename(p.rstrip("/")) for p in paths))
+            self._show_message(f"{len(paths)} 個の名前をコピーしました")
+
+    def trash_selected(self):
+        paths = [p for p in self._chosen_paths() if os.path.lexists(p)]
+        if not paths:
+            return
+        what = f"「{os.path.basename(paths[0])}」" if len(paths) == 1 else f"選んだ {len(paths)} 個"
+        answer = QMessageBox.question(
+            self, APP_NAME,
+            f"{what}をゴミ箱へ移します。\n\nゴミ箱から復元するか、「元に戻す」（Ctrl+Z）で戻せます。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        ops, failed = [], []
+        for p in paths:
+            try:
+                ops.append(move_to_trash(p))
+            except OSError as e:
+                failed.append((p, e.strerror or str(e)))
+        self.history.push(GroupOp("ゴミ箱へ移す", ops))
+        for op in ops:
+            prefix = op.path.rstrip("/") + "/"
+            for path in [k for k in self.items if k == op.path or k.startswith(prefix)]:
+                self._remove_item(self.items[path])
+        self._update_undo_button()
+        self._update_selection_buttons()
+        if self.infos:
+            self._update_count()
+        self._show_message(f"{len(ops)} 個をゴミ箱へ移しました（「元に戻す」で戻せます）")
+        self._report_failures(f"{len(ops)} 個をゴミ箱へ移しました。", failed)
+
+    def toggle_select_all(self):
+        total = len(self._visible_items())
+        if total and len(self._sel()) == total:
             self.list.clearSelection()
         else:
-            self.list.selectAll()
+            self.select_visible()
         self.list.setFocus()
 
     def _update_selection_buttons(self):
         """複数選んだときのボタンの文字と、まとめて直すボタンの表示。"""
-        count = len([i for i in self.list.selectedItems()])
-        total = self.list.topLevelItemCount()
+        count = len(self._sel())
+        total = len(self._visible_items())
         multi = count > 1
         self.select_all_button.setEnabled(total > 0)
         self.select_all_button.setText("選択を解除" if total > 1 and count == total else "すべて選択")
