@@ -37,10 +37,11 @@ from .detect import (
     OK_TEXT,
     UNKNOWN,
     format_size,
+    format_size_short,
     inspect,
     name_with_extension,
 )
-from . import archive, convert, hashing, mediainfo, nautilus, packer, renamer, splitjoin, textenc
+from . import archive, convert, docinfo, folderstats, hashing, mediainfo, nautilus, packer, renamer, splitjoin, textenc
 from .trash import TrashOp, move_to_trash
 from .dialogs import (
     BulkFixDialog,
@@ -49,7 +50,10 @@ from .dialogs import (
     ConvertDialog,
     DuplicatesDialog,
     HashDialog,
+    DocInfoDialog,
+    FolderStatsDialog,
     MediaInfoDialog,
+    TakenTimesDialog,
     CompressDialog,
     HistoryDialog,
     ModeDialog,
@@ -65,6 +69,7 @@ from .fileops import (
     RenameOp,
     bulk_rename,
     bulk_set_mode,
+    bulk_set_mtimes,
     bulk_set_times,
     UndoConflict,
     UndoError,
@@ -179,6 +184,14 @@ def _needs_fix(info):
     return info.status in (MISMATCH, NOEXT) and bool(info.suggestions) and info.suggestions[0] != ""
 
 
+_DOC_MIME_WORDS = ("pdf", "msword", "ms-excel", "ms-powerpoint", "officedocument", "opendocument",
+                   "encrypted", "cdfv2", "x-ole-storage", "ms-office")
+
+
+def _is_doc_mime(info):
+    return info.kind == "file" and any(w in info.mime.lower() for w in _DOC_MIME_WORDS)
+
+
 def _ext_label(ext):
     return "." + ext if ext else "（拡張子なし）"
 
@@ -219,6 +232,7 @@ class MainWindow(QMainWindow):
         self.db = TypeDB()
         self.infos = {}  # path -> FileInfo
         self._media_cache = {}  # path -> (更新日時, MediaInfo)
+        self._doc_cache = {}  # path -> (更新日時, DocInfo)
         self.items = {}  # path -> 一覧の行
         self.history = History()
         self.recent = RecentFiles()
@@ -353,6 +367,7 @@ class MainWindow(QMainWindow):
         form.setContentsMargins(0, 4, 0, 4)
         form.setLabelAlignment(Qt.AlignRight)
         self.fields = {}
+        self.field_labels = {}
         for key, label in [
             ("name", "名前"),
             ("folder", "場所"),
@@ -371,8 +386,10 @@ class MainWindow(QMainWindow):
             value.setWordWrap(True)
             value.setTextFormat(Qt.PlainText)  # ファイル名の < > をタグと誤解しないように
             value.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            form.addRow(label + "：", value)
+            label_widget = QLabel(label + "：")
+            form.addRow(label_widget, value)
             self.fields[key] = value
+            self.field_labels[key] = label_widget
         layout.addWidget(detail)
 
         # 下のボタン列
@@ -386,6 +403,7 @@ class MainWindow(QMainWindow):
         history_button.clicked.connect(self.show_history)
         more_button = QPushButton("その他")
         more_menu = QMenu(more_button)
+        more_menu.addAction("フォルダーの中身を集計する（フォルダーを選んで）…", lambda: self.folder_stats(None))
         more_menu.addAction("同じ中身のファイルを探す（フォルダーを選んで）…",
                             lambda: self.find_duplicates(from_folder=True))
         more_menu.addAction("自分用の辞書を開く…", self.open_user_dict)
@@ -1064,6 +1082,8 @@ class MainWindow(QMainWindow):
         view_action.setEnabled(info is not None and info.kind == "file")
         if info is not None and info.kind == "file" and info.mime.startswith(("image/", "video/")):
             menu.addAction("写真・動画の詳しい情報（撮影日時・カメラ・場所）", self.show_media_info)
+        if info is not None and _is_doc_mime(info):
+            menu.addAction("文書の詳しい情報（作成者・ページ数・パスワードの有無）", self.show_doc_info)
         exists = info is not None and info.kind != "missing"
         open_action = menu.addAction("いつものアプリで開く", self.open_with_default)
         open_action.setEnabled(exists)
@@ -1092,12 +1112,16 @@ class MainWindow(QMainWindow):
         menu.addAction("まとめてリネーム…（連番・置き換え・日時・ランダム）", self.bulk_rename_selected)
         mode_action = menu.addAction("属性の変更…", self.change_mode_current)
         times_action = menu.addAction("日時の変更…", self.change_times_current)
+        media_files = [p for p in files if self._is_media_path(p)]
+        if media_files:
+            menu.addAction(f"日時を撮影日時に合わせる…（{len(media_files)} 個）", self.set_times_to_taken)
         if info is not None and info.kind in ("symlink", "missing"):
             mode_action.setEnabled(False)
             times_action.setEnabled(False)
         menu.addAction("すべて選択（Ctrl+A）", self.select_visible)
         if info is not None and info.kind == "dir":
             menu.addAction("フォルダーの中身を一覧に入れる", lambda: self.add_folder_contents(info.path))
+            menu.addAction("フォルダーの中身を集計する", lambda: self.folder_stats(info.path))
         menu.addSeparator()
         menu.addAction("一覧から外す（Delete）", self.remove_selected)
         trash_action = menu.addAction("ゴミ箱へ移す…", self.trash_selected)
@@ -1299,6 +1323,105 @@ class MainWindow(QMainWindow):
             self._show_message("写真・動画の情報は見つかりませんでした")
             return
         MediaInfoDialog(info.path, media, self).exec()
+
+    def _doc_for(self, info):
+        """PDF・Office 文書なら DocInfo（覚えておいて、同じファイルは読み直さない）。"""
+        if info is None or info.kind != "file" or info.error or not _is_doc_mime(info):
+            return None
+        cached = self._doc_cache.get(info.path)
+        if cached and cached[0] == info.mtime:
+            return cached[1]
+        doc = docinfo.read(info.path)
+        if len(self._doc_cache) > 2000:
+            self._doc_cache.clear()
+        self._doc_cache[info.path] = (info.mtime, doc)
+        return doc
+
+    def show_doc_info(self):
+        info = self._fresh_current()
+        doc = self._doc_for(info)
+        if doc is None:
+            self._show_message("文書の情報は読み取れませんでした")
+            return
+        DocInfoDialog(info.path, doc, self).exec()
+
+    def _is_media_path(self, path):
+        info = self.infos.get(path)
+        return info is not None and info.kind == "file" and info.mime.startswith(("image/", "video/"))
+
+    def set_times_to_taken(self):
+        paths = [p for p in self._chosen_paths()
+                 if os.path.isfile(p) and not os.path.islink(p) and self._is_media_path(p)]
+        if not paths:
+            self._show_message("写真・動画を選んでください")
+            return
+        if len(paths) > 20:
+            def work(progress, cancel):
+                out = []
+                for i, p in enumerate(paths):
+                    if cancel.is_set():
+                        return None
+                    out.extend(mediainfo.plan_file_times([p]))
+                    if i % 10 == 0:
+                        progress(i / len(paths), os.path.basename(p))
+                return out
+            plan, error = run_job(self, f"{len(paths):,} 個の撮影日時を読んでいます", work)
+            if error is not None:
+                self._report_error("撮影日時を読めませんでした。", error)
+                return
+            if plan is None:
+                return
+        else:
+            plan = mediainfo.plan_file_times(paths)
+        dialog = TakenTimesDialog(plan, self)
+        if dialog.exec() != TakenTimesDialog.Accepted or not dialog.changes:
+            return
+        group, failed = bulk_set_mtimes([(p, mediainfo.mtime_ns(t)) for p, _, t in dialog.changes])
+        if group.ops:
+            self.history.push(group)
+        self._refresh_paths([p for p, _, _ in plan])
+        self._show_message(f"{len(group.ops)} 個の更新日時を撮影日時に合わせました（「元に戻す」で戻せます）")
+        self._report_failures(f"{len(group.ops)} 個の日時を合わせました。", failed)
+
+    def folder_stats(self, folder=None):
+        if folder is None:
+            folder = QFileDialog.getExistingDirectory(self, "集計するフォルダーを選んでください",
+                                                      os.path.expanduser("~"))
+            if not folder:
+                return
+        self._reload_dict()
+        db = self.db
+
+        def work(progress, cancel):
+            return folderstats.scan(folder, db, progress, cancel)
+
+        stats, error = run_job(self, f"「{os.path.basename(folder) or folder}」の中身を集計しています", work)
+        if error is not None:
+            self._report_error("集計できませんでした。", error)
+            return
+        if stats is None:
+            return
+        if stats.files == 0:
+            self._show_message("このフォルダーにはファイルがありません")
+            return
+        dialog = FolderStatsDialog(stats, format_size_short, self)
+        if dialog.exec() != FolderStatsDialog.Accepted or not dialog.chosen:
+            return
+        chosen = dialog.chosen
+        if len(chosen) > FOLDER_LIMIT:
+            QMessageBox.information(
+                self, APP_NAME, f"数が多いため、最初の {FOLDER_LIMIT:,} 個だけ一覧に入れます。")
+            chosen = chosen[:FOLDER_LIMIT]
+        self.add_paths(chosen, remember=False)
+        if dialog.chosen_label in ("mismatch", "noext"):
+            index = self.filter_combo.findData("fix")
+            if index >= 0:
+                self.filter_combo.setCurrentIndex(index)
+            self.select_visible()
+            how = "「この拡張子に直す」" if len(chosen) == 1 else "「拡張子をまとめて直す」"
+            self._show_message(f"{len(chosen):,} 個を一覧に入れました。{how}で直せます")
+        else:
+            self._show_message(f"{len(chosen):,} 個を一覧に入れました")
 
     # ---- 文字コードの変換・分割・結合 ----
     def _is_text_path(self, path):
@@ -1621,7 +1744,15 @@ class MainWindow(QMainWindow):
         f["size"].setText(format_size(info.size) if info.kind == "file" else "")
         f["mtime"].setText(info.mtime.strftime("%Y-%m-%d %H:%M:%S") if info.mtime else "")
         media = self._media_for(info)
-        f["media"].setText(media.summary() if media else "")
+        doc = None if media else self._doc_for(info)
+        if doc is not None:
+            self.field_labels["media"].setText("文書の情報：")
+            f["media"].setText(doc.summary())
+            f["media"].setStyleSheet(f"color: {RED};" if doc.encrypted or doc.has_macro else "")
+        else:
+            self.field_labels["media"].setText("撮影情報：")
+            f["media"].setText(media.summary() if media else "")
+            f["media"].setStyleSheet("")
         f["mode"].setText(
             f"{format_mode(info.mode)}　{info.owner}:{info.group}" if info.mtime and info.kind != "symlink" else ""
         )

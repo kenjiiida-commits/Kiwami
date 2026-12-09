@@ -116,6 +116,34 @@ def taken_at(path):
     return info.taken if info else None
 
 
+def capture_time(path):
+    """ファイルの日時合わせに使う撮影日時（写真）・作成日時（動画）。
+    写真の「変更日時」しか記録がないものや、ありえない日時は None。"""
+    info = read(path)
+    if info is None or info.taken is None or info.taken_label == "日時（変更日時）":
+        return None
+    if not (1970 < info.taken.year < 2100):
+        return None
+    return info.taken
+
+
+def plan_file_times(paths, when=capture_time):
+    """[(パス, 今の更新日時, 撮影日時 or None)]。撮影日時がないものは None のまま返す。"""
+    plan = []
+    for path in paths:
+        try:
+            current = datetime.fromtimestamp(os.lstat(path).st_mtime)
+        except (OSError, ValueError, OverflowError):
+            continue
+        plan.append((path, current, when(path)))
+    return plan
+
+
+def mtime_ns(dt):
+    """日時（この PC の時刻として）→ ナノ秒。秒より細かいところは 0。"""
+    return int(dt.timestamp()) * 1_000_000_000
+
+
 def read(path):
     try:
         with open(path, "rb") as f:

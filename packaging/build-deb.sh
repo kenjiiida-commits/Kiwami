@@ -100,7 +100,7 @@ Priority: optional
 Architecture: all
 Installed-Size: $SIZE
 Depends: python3 (>= 3.12), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, libmagic1t64 | libmagic1
-Recommends: python3-pyside6.qtnetwork, 7zip, qt6-qpa-plugins
+Recommends: python3-pyside6.qtnetwork, 7zip, qt6-qpa-plugins, poppler-utils
 Suggests: unrar, qt6-image-formats-plugins, ffmpeg
 Maintainer: $MAINTAINER
 Homepage: https://github.com/kenjiiida-commits/Kiwami
@@ -117,7 +117,11 @@ Description: small window that identifies file types and fixes extensions
  check against a pasted value), compare two files, and find files with
  identical content. It reads photo and video details (capture date,
  camera, exposure, location, duration) from JPEG, HEIC, MP4 and MOV, and
- can rename by capture date. It converts text encodings (Shift_JIS to UTF-8 and
+ can rename by capture date or set file times to the capture date. It shows
+ document details (pages, author, creating application, dates, passwords
+ and macros) for PDF, Word, Excel, PowerPoint and LibreOffice files, and
+ summarizes a folder by file type, size and mismatched extensions.
+ It converts text encodings (Shift_JIS to UTF-8 and
  line endings, with undo) and splits large files into pieces and joins
  them again with a checksum. It can also show text with
  Japanese encoding detection, images, hex dumps and archive listings,

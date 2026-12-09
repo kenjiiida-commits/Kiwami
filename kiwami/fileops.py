@@ -356,6 +356,20 @@ def bulk_set_times(paths, atime_ns=None, mtime_ns=None):
     return GroupOp("日時をまとめて変更", ops), failed
 
 
+def bulk_set_mtimes(pairs, label="日時を撮影日時に合わせる"):
+    """[(パス, 新しい更新日時ナノ秒)] の更新日時を変える。アクセス日時はそのまま。"""
+    ops, failed = [], []
+    for path, mtime_ns in pairs:
+        try:
+            st = os.lstat(path)
+            op = set_times(path, st.st_atime_ns, mtime_ns)
+            if op is not None:
+                ops.append(op)
+        except (OSError, ValueError, OverflowError) as e:
+            failed.append((path, _reason(e)))
+    return GroupOp(label, ops), failed
+
+
 # ---------------------------------------------------------------- 履歴
 
 def _relocated(path, old, new):

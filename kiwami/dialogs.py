@@ -1504,3 +1504,245 @@ class MediaInfoDialog(QDialog):
             privacy.setStyleSheet("color: palette(placeholder-text);")
             privacy.setWordWrap(True)
             layout.addWidget(privacy)
+
+
+# ------------------------------------------------------------------ 文書の詳しい情報
+
+class DocInfoDialog(QDialog):
+    def __init__(self, path, info, parent=None):
+        from PySide6.QtGui import QGuiApplication
+
+        super().__init__(parent)
+        self.setWindowTitle("文書の詳しい情報")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        title = QLabel(os.path.basename(path))
+        title.setTextFormat(Qt.PlainText)
+        title.setWordWrap(True)
+        title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+        grid = QGridLayout()
+        rows = info.rows()
+        for r, (label, value) in enumerate(rows):
+            grid.addWidget(QLabel(label + "："), r, 0, Qt.AlignRight | Qt.AlignTop)
+            v = QLabel(value)
+            v.setTextFormat(Qt.PlainText)
+            v.setWordWrap(True)
+            v.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            if label in ("パスワード", "マクロ", "暗号化"):
+                v.setStyleSheet("color: #c62828;")
+            grid.addWidget(v, r, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        if info.author or info.last_author or info.company:
+            note = QLabel("※ 作成者や会社の名前は、文書を人に渡すとそのまま伝わります。")
+            note.setStyleSheet("color: palette(placeholder-text);")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        buttons = QHBoxLayout()
+        copy = QPushButton("まとめてコピー")
+        text = "\n".join(f"{k}：{v}" for k, v in rows)
+        copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(f"{os.path.basename(path)}\n{text}"))
+        buttons.addWidget(copy)
+        buttons.addStretch(1)
+        close = QPushButton("閉じる")
+        close.setDefault(True)
+        close.clicked.connect(self.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+
+# ------------------------------------------------------------------ 日時を撮影日時に合わせる
+
+class TakenTimesDialog(QDialog):
+    """更新日時を撮影日時に合わせる前に、変わる日時の一覧を見せる。"""
+
+    def __init__(self, plan, parent=None):
+        """plan: [(パス, 今の更新日時, 撮影日時 or None)]"""
+        from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
+
+        super().__init__(parent)
+        self.setWindowTitle("日時を撮影日時に合わせる")
+        self.resize(660, 440)
+        layout = QVBoxLayout(self)
+        changes = [p for p in plan if p[2] is not None and p[1].replace(microsecond=0) != p[2]]
+        same = [p for p in plan if p[2] is not None and p[1].replace(microsecond=0) == p[2]]
+        missing = [p for p in plan if p[2] is None]
+        head = f"{len(changes)} 個の更新日時を、撮影日時（動画は作成日時）に合わせます。"
+        if not changes:
+            head = "合わせるものはありません。"
+        layout.addWidget(QLabel(head))
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["名前", "今の更新日時", "撮影日時（合わせる日時）"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 240)
+        self.tree.setColumnWidth(1, 170)
+        gray = QColor("#888888")
+        for path, current, taken in changes + same + missing:
+            if taken is None:
+                new = "記録なし（そのまま）"
+            elif current.replace(microsecond=0) == taken:
+                new = "同じ（そのまま）"
+            else:
+                new = taken.strftime("%Y-%m-%d %H:%M:%S")
+            item = QTreeWidgetItem([os.path.basename(path), current.strftime("%Y-%m-%d %H:%M:%S"), new])
+            item.setToolTip(0, path)
+            if taken is None or current.replace(microsecond=0) == taken:
+                for c in range(3):
+                    item.setForeground(c, gray)
+            self.tree.addTopLevelItem(item)
+        layout.addWidget(self.tree, 1)
+        notes = []
+        if missing:
+            notes.append(f"撮影日時の記録がない {len(missing)} 個は、そのままにします。")
+        notes.append("アクセス日時は変えません。あとで「元に戻す」でまとめて戻せます。")
+        note = QLabel("\n".join(notes))
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok = buttons.button(QDialogButtonBox.Ok)
+        ok.setText("合わせる")
+        ok.setEnabled(bool(changes))
+        buttons.button(QDialogButtonBox.Cancel).setText("やめる" if changes else "閉じる")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.changes = changes
+
+
+# ------------------------------------------------------------------ フォルダーの中身の集計
+
+class FolderStatsDialog(QDialog):
+    """集計の結果。選んだものを小窓の一覧に入れられる（self.chosen にパスが入る）。"""
+
+    def __init__(self, stats, size_fmt, parent=None):
+        from PySide6.QtGui import QGuiApplication
+        from PySide6.QtWidgets import QProgressBar, QTreeWidget, QTreeWidgetItem
+
+        from .folderstats import report_text
+
+        super().__init__(parent)
+        self.stats = stats
+        self.chosen = []
+        self.chosen_label = ""
+        self.setWindowTitle("フォルダーの中身の集計")
+        self.resize(660, 600)
+        layout = QVBoxLayout(self)
+        title = QLabel(stats.folder)
+        title.setTextFormat(Qt.PlainText)
+        title.setWordWrap(True)
+        title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+        head = f"ファイル {stats.files:,} 個・フォルダー {stats.dirs:,} 個・合計 {size_fmt(stats.total)}"
+        if stats.stopped:
+            head += "（途中までの集計）"
+        layout.addWidget(QLabel(head))
+
+        # 種類ごと
+        self.cats = QTreeWidget()
+        self.cats.setHeaderLabels(["種類", "個数", "容量", "割合"])
+        self.cats.setRootIsDecorated(False)
+        self.cats.setColumnWidth(0, 220)
+        self.cats.setColumnWidth(1, 90)
+        self.cats.setColumnWidth(2, 110)
+        for key, name, count, size, share in stats.rows():
+            item = QTreeWidgetItem([name, f"{count:,} 個", size_fmt(size), ""])
+            item.setData(0, Qt.UserRole, key)
+            item.setTextAlignment(1, Qt.AlignRight | Qt.AlignVCenter)
+            item.setTextAlignment(2, Qt.AlignRight | Qt.AlignVCenter)
+            self.cats.addTopLevelItem(item)
+            bar = QProgressBar()
+            bar.setRange(0, 1000)
+            bar.setValue(int(share * 1000))
+            bar.setFormat(f"{share * 100:.1f}%")
+            bar.setMaximumHeight(18)
+            self.cats.setItemWidget(item, 3, bar)
+        height = 36 + 26 * len(stats.rows())
+        self.cats.setMinimumHeight(min(height, 280))
+        self.cats.setMaximumHeight(max(min(height, 280), 120))
+        self.cats.itemDoubleClicked.connect(lambda item, _c: self._take_category(item))
+        layout.addWidget(self.cats)
+        cat_row = QHBoxLayout()
+        self.cat_button = QPushButton("選んだ種類を一覧に入れる")
+        self.cat_button.setEnabled(False)
+        self.cat_button.clicked.connect(lambda: self._take_category(self.cats.currentItem()))
+        self.cats.currentItemChanged.connect(lambda cur, _p: self.cat_button.setEnabled(cur is not None))
+        cat_row.addStretch(1)
+        cat_row.addWidget(self.cat_button)
+        layout.addLayout(cat_row)
+
+        # 拡張子の食い違い
+        fix_box = QGridLayout()
+        mm = QLabel(f"拡張子が中身と違うもの：{len(stats.mismatches):,} 個")
+        if stats.mismatches:
+            mm.setStyleSheet("color: #c62828; font-weight: bold;")
+        fix_box.addWidget(mm, 0, 0)
+        b1 = QPushButton("一覧に入れて直す")
+        b1.setEnabled(bool(stats.mismatches))
+        b1.clicked.connect(lambda: self._take(stats.mismatches, "mismatch"))
+        fix_box.addWidget(b1, 0, 1)
+        ne = QLabel(f"拡張子がないもの（付けられるもの）：{len(stats.noext):,} 個")
+        fix_box.addWidget(ne, 1, 0)
+        b2 = QPushButton("一覧に入れて直す")
+        b2.setEnabled(bool(stats.noext))
+        b2.clicked.connect(lambda: self._take(stats.noext, "noext"))
+        fix_box.addWidget(b2, 1, 1)
+        fix_box.setColumnStretch(0, 1)
+        layout.addLayout(fix_box)
+
+        # 大きいファイル
+        layout.addWidget(QLabel("大きいファイル："))
+        self.big = QTreeWidget()
+        self.big.setHeaderLabels(["大きさ", "名前（フォルダーの中の場所）"])
+        self.big.setRootIsDecorated(False)
+        self.big.setColumnWidth(0, 110)
+        for size, path in stats.largest:
+            item = QTreeWidgetItem([size_fmt(size), os.path.relpath(path, stats.folder)])
+            item.setTextAlignment(0, Qt.AlignRight | Qt.AlignVCenter)
+            item.setData(0, Qt.UserRole, path)
+            item.setToolTip(1, path)
+            self.big.addTopLevelItem(item)
+        self.big.itemDoubleClicked.connect(lambda item, _c: self._take([item.data(0, Qt.UserRole)], "big"))
+        layout.addWidget(self.big, 1)
+
+        extra = []
+        if stats.oldest and stats.newest:
+            extra.append(f"更新日時：{stats.oldest[0]:%Y-%m-%d} 〜 {stats.newest[0]:%Y-%m-%d}")
+        if stats.links:
+            extra.append(f"リンク {stats.links:,} 個は数えていません")
+        if stats.unreadable:
+            extra.append(f"読めなかったもの {stats.unreadable:,} 個")
+        if extra:
+            note = QLabel("　".join(extra))
+            note.setStyleSheet("color: palette(placeholder-text);")
+            note.setWordWrap(True)
+            layout.addWidget(note)
+
+        buttons = QHBoxLayout()
+        copy = QPushButton("結果をコピー")
+        copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(report_text(stats, size_fmt)))
+        buttons.addWidget(copy)
+        big_all = QPushButton("大きいファイルを一覧に入れる")
+        big_all.setEnabled(bool(stats.largest))
+        big_all.clicked.connect(lambda: self._take([p for _, p in stats.largest], "big"))
+        buttons.addWidget(big_all)
+        buttons.addStretch(1)
+        close = QPushButton("閉じる")
+        close.setDefault(True)
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+    def _take_category(self, item):
+        if item is None:
+            return
+        key = item.data(0, Qt.UserRole)
+        self._take(self.stats.paths_of(key), key)
+
+    def _take(self, paths, label):
+        if not paths:
+            return
+        self.chosen = list(paths)
+        self.chosen_label = label
+        self.accept()
